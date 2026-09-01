@@ -6087,6 +6087,14 @@ impl Window {
         self.a11y.is_active()
     }
 
+    /// Forces accessibility tree construction in native renderer tests.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn activate_a11y_for_test(&mut self) {
+        self.a11y.activate_for_test();
+        self.refresh();
+    }
+
     /// Debug representation of the last frame's accessibility information.
     pub fn debug_a11y_tree_json(&self) -> Option<String> {
         self.a11y.debug_tree_json()
