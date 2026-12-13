@@ -10,26 +10,23 @@ workspace = true
 
 [lib]
 path = "src/onboarding.rs"
+test = false
+doctest = false
 
 [features]
 default = []
 
 [dependencies]
-ai_onboarding.workspace = true
 anyhow.workspace = true
 client.workspace = true
-command_palette_hooks.workspace = true
+cloud_api_types.workspace = true
+collections.workspace = true
 component.workspace = true
 db.workspace = true
 documented.workspace = true
-editor.workspace = true
-feature_flags.workspace = true
 fs.workspace = true
 fuzzy.workspace = true
 gpui.workspace = true
-itertools.workspace = true
-language.workspace = true
-language_model.workspace = true
 menu.workspace = true
 notifications.workspace = true
 picker.workspace = true
@@ -37,11 +34,18 @@ project.workspace = true
 schemars.workspace = true
 serde.workspace = true
 settings.workspace = true
+telemetry.workspace = true
 theme.workspace = true
+theme_settings.workspace = true
 ui.workspace = true
 util.workspace = true
 vim_mode_setting.workspace = true
-workspace-hack.workspace = true
 workspace.workspace = true
 zed_actions.workspace = true
 zlog.workspace = true
+
+[dev-dependencies]
+db = {workspace = true, features = ["test-support"]}
+
+[package.metadata.cargo-shear]
+ignored = ["component", "documented"]

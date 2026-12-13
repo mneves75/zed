@@ -10,9 +10,10 @@ workspace = true
 
 [lib]
 path = "src/telemetry_events.rs"
+test = false
+doctest = false
 
 [dependencies]
-semantic_version.workspace = true
-serde.workspace = true
+semver.workspace = true
+serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-workspace-hack.workspace = true

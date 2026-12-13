@@ -1,9 +1,9 @@
-use std::{rc::Rc, time::Duration};
+use std::rc::Rc;
 
 use collections::HashMap;
-use gpui::{Animation, AnimationExt as _, Entity, Transformation, WeakEntity, percentage};
+use gpui::{Anchor, Entity, WeakEntity};
 use project::debugger::session::{ThreadId, ThreadStatus};
-use ui::{ContextMenu, DropdownMenu, DropdownStyle, Indicator, prelude::*};
+use ui::{CommonAnimationExt, ContextMenu, DropdownMenu, Indicator, Tooltip, prelude::*};
 use util::{maybe, truncate_and_trailoff};
 
 use crate::{
@@ -94,7 +94,7 @@ impl DebugPanel {
         let running_state = running_state?;
 
         let mut session_entries = Vec::with_capacity(self.sessions_with_children.len() * 3);
-        let mut sessions_with_children = self.sessions_with_children.iter().peekable();
+        let mut sessions_with_children = self.sessions_with_children.iter();
 
         while let Some((root, children)) = sessions_with_children.next() {
             let root_entry = if let Ok([single_child]) = <&[_; 1]>::try_from(children.as_slice())
@@ -103,7 +103,7 @@ impl DebugPanel {
             {
                 sessions_with_children.next();
                 SessionListEntry {
-                    leaf: single_child.clone(),
+                    leaf: single_child,
                     ancestors: vec![root.clone()],
                 }
             } else {
@@ -113,23 +113,6 @@ impl DebugPanel {
                 }
             };
             session_entries.push(root_entry);
-
-            session_entries.extend(
-                sessions_with_children
-                    .by_ref()
-                    .take_while(|(session, _)| {
-                        session
-                            .read(cx)
-                            .session(cx)
-                            .read(cx)
-                            .parent_id(cx)
-                            .is_some()
-                    })
-                    .map(|(session, _)| SessionListEntry {
-                        leaf: session.clone(),
-                        ancestors: vec![],
-                    }),
-            );
         }
 
         let weak = cx.weak_entity();
@@ -149,14 +132,10 @@ impl DebugPanel {
         let session_state_indicator = if is_terminated {
             Indicator::dot().color(Color::Error).into_any_element()
         } else if !is_started {
-            Icon::new(IconName::ArrowCircle)
+            Icon::new(IconName::LoadCircle)
                 .size(IconSize::Small)
                 .color(Color::Muted)
-                .with_animation(
-                    "arrow-circle",
-                    Animation::new(Duration::from_secs(2)).repeat(),
-                    |icon, delta| icon.transform(Transformation::rotate(percentage(delta))),
-                )
+                .with_rotate_animation(2)
                 .into_any_element()
         } else {
             match running_state.thread_status(cx).unwrap_or_default() {
@@ -168,7 +147,6 @@ impl DebugPanel {
         let trigger = h_flex()
             .gap_2()
             .child(session_state_indicator)
-            .justify_between()
             .child(
                 DebugPanel::dropdown_label(trigger_label)
                     .when(is_terminated, |this| this.strikethrough()),
@@ -219,7 +197,7 @@ impl DebugPanel {
                         },
                         {
                             let weak = weak.clone();
-                            let leaf = session_entry.leaf.clone();
+                            let leaf = session_entry.leaf;
                             move |window, cx| {
                                 weak.update(cx, |panel, cx| {
                                     panel.activate_session(leaf.clone(), window, cx);
@@ -232,8 +210,9 @@ impl DebugPanel {
                 this
             }),
         )
-        .style(DropdownStyle::Ghost)
-        .handle(self.session_picker_menu_handle.clone());
+        .attach(Anchor::BottomLeft)
+        .handle(self.session_picker_menu_handle.clone())
+        .trigger_tooltip(Tooltip::text("Select a Debug Session"));
 
         Some(menu)
     }
@@ -272,10 +251,9 @@ impl DebugPanel {
             .child(session_entry.label_element(self_depth, cx))
             .child(
                 IconButton::new("close-debug-session", IconName::Close)
-                    .visible_on_hover(id.clone())
+                    .visible_on_hover(id)
                     .icon_size(IconSize::Small)
                     .on_click({
-                        let weak = weak.clone();
                         move |_, window, cx| {
                             weak.update(cx, |panel, cx| {
                                 panel.close_session(session_entity_id, window, cx);
@@ -344,8 +322,8 @@ impl DebugPanel {
                         this
                     }),
                 )
+                .attach(Anchor::BottomLeft)
                 .disabled(session_terminated)
-                .style(DropdownStyle::Ghost)
                 .handle(self.thread_picker_menu_handle.clone()),
             )
         } else {

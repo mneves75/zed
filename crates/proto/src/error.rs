@@ -22,12 +22,14 @@
 /// When handling an error you can use .error_code() to match which error it was
 /// and .error_tag() to read any tags.
 ///
-/// ```
+/// ```ignore
+/// use proto::{ErrorCode, ErrorExt};
+///
 /// match err.error_code() {
-///   ErrorCode::Forbidden => alert("I'm sorry I can't do that.")
+///   ErrorCode::Forbidden => alert("I'm sorry I can't do that."),
 ///   ErrorCode::WrongReleaseChannel =>
-///     alert(format!("You need to be on the {} release channel.", err.error_tag("required").unwrap()))
-///   ErrorCode::Internal => alert("Sorry, something went wrong")
+///     alert(format!("You need to be on the {} release channel.", err.error_tag("required").unwrap())),
+///   ErrorCode::Internal => alert("Sorry, something went wrong"),
 /// }
 /// ```
 ///
@@ -104,7 +106,7 @@ impl ErrorExt for anyhow::Error {
         if let Some(rpc_error) = self.downcast_ref::<RpcError>() {
             rpc_error.to_proto()
         } else {
-            ErrorCode::Internal
+            code_for_untyped_error(self)
                 .message(
                     format!("{self:#}")
                         .lines()
@@ -124,8 +126,19 @@ impl ErrorExt for anyhow::Error {
         if let Some(rpc_error) = self.downcast_ref::<RpcError>() {
             rpc_error.cloned()
         } else {
-            anyhow::anyhow!("{self}")
+            anyhow::anyhow!("{self:#}")
         }
+    }
+}
+
+fn code_for_untyped_error(error: &anyhow::Error) -> ErrorCode {
+    let io_error_kind = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .map(std::io::Error::kind);
+    match io_error_kind {
+        Some(std::io::ErrorKind::AlreadyExists) => ErrorCode::AlreadyExists,
+        _ => ErrorCode::Internal,
     }
 }
 
@@ -157,6 +170,12 @@ pub struct RpcError {
 /// in the app; however it is useful for chaining .message() and .with_tag() on
 /// ErrorCode.
 impl RpcError {
+    /// Returns the raw server-provided error message without any RPC framing
+    /// (e.g. without the "RPC request X failed: " prefix that `Display` adds).
+    pub fn raw_message(&self) -> &str {
+        &self.msg
+    }
+
     /// from_proto converts a crate::Error into an anyhow::Error containing
     /// an RpcError.
     pub fn from_proto(error: &crate::Error, request: &str) -> anyhow::Error {
@@ -190,10 +209,10 @@ impl ErrorExt for RpcError {
     fn error_tag(&self, k: &str) -> Option<&str> {
         for tag in &self.tags {
             let mut parts = tag.split('=');
-            if let Some(key) = parts.next() {
-                if key == k {
-                    return parts.next();
-                }
+            if let Some(key) = parts.next()
+                && key == k
+            {
+                return parts.next();
             }
         }
         None
@@ -244,5 +263,29 @@ impl From<ErrorCode> for RpcError {
             msg: format!("{:?}", code),
             tags: Default::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    fn test_other_untyped_errors_stay_internal() {
+        // A different I/O failure, even with "already exists" in a path.
+        let error = anyhow::Error::from(io::Error::from(io::ErrorKind::PermissionDenied))
+            .context("renaming \"/root/already exists.txt\" into \"/root/b.txt\"");
+        assert_eq!(error.to_proto().code(), ErrorCode::Internal);
+
+        // Text alone is never trusted.
+        let error = anyhow::anyhow!("path already exists: \"/root/b.txt\"");
+        assert_eq!(error.to_proto().code(), ErrorCode::Internal);
+    }
+
+    #[test]
+    fn test_rpc_error_code_takes_precedence() {
+        let error = ErrorCode::Forbidden.anyhow().context("while renaming");
+        assert_eq!(error.to_proto().code(), ErrorCode::Forbidden);
     }
 }

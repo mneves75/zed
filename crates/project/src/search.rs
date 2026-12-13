@@ -1,19 +1,23 @@
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
-use anyhow::Result;
+use anyhow::{Ok, Result};
 use client::proto;
-use fancy_regex::{Captures, Regex, RegexBuilder};
+use fancy_regex::{Captures, Expander, Regex, RegexBuilder};
 use gpui::Entity;
+use itertools::Itertools as _;
 use language::{Buffer, BufferSnapshot, CharKind};
 use smol::future::yield_now;
 use std::{
     borrow::Cow,
-    io::{BufRead, BufReader, Read},
+    collections::BTreeSet,
+    io::{self, Read},
     ops::Range,
-    path::Path,
     sync::{Arc, LazyLock},
 };
 use text::Anchor;
-use util::paths::PathMatcher;
+use util::{
+    paths::{PathMatcher, PathStyle},
+    rel_path::RelPath,
+};
 
 #[derive(Debug)]
 pub enum SearchResult {
@@ -22,6 +26,8 @@ pub enum SearchResult {
         ranges: Vec<Range<Anchor>>,
     },
     LimitReached,
+    WaitingForScan,
+    Searching,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -38,6 +44,18 @@ pub struct SearchInputs {
     files_to_exclude: PathMatcher,
     match_full_paths: bool,
     buffers: Option<Vec<Entity<Buffer>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchPositionHint {
+    Line(u32),
+    ByteOffset(usize),
+}
+
+impl Default for MatchPositionHint {
+    fn default() -> Self {
+        Self::Line(0)
+    }
 }
 
 impl SearchInputs {
@@ -64,16 +82,18 @@ pub enum SearchQuery {
         include_ignored: bool,
         inner: SearchInputs,
     },
-
     Regex {
         regex: Regex,
         replacement: Option<String>,
-        multiline: bool,
+        /// `replacement` with escape sequences resolved and capture references delimited, ready
+        /// for `Captures::expand`. Only set for queries that are not `escaped`.
+        replacement_template: Option<String>,
         whole_word: bool,
         case_sensitive: bool,
         include_ignored: bool,
         one_match_per_line: bool,
         inner: SearchInputs,
+        escaped: bool,
     },
 }
 
@@ -87,7 +107,7 @@ impl SearchQuery {
     /// Create a text query
     ///
     /// If `match_full_paths` is true, include/exclude patterns will always be matched against fully qualified project paths beginning with a project root.
-    /// If `match_full_paths` is false, patterns will be matched against full paths only when the project has multiple roots.
+    /// If `match_full_paths` is false, patterns will be matched against worktree-relative paths.
     pub fn text(
         query: impl ToString,
         whole_word: bool,
@@ -98,20 +118,20 @@ impl SearchQuery {
         match_full_paths: bool,
         buffers: Option<Vec<Entity<Buffer>>>,
     ) -> Result<Self> {
-        let query = query.to_string();
+        let mut query = query.to_string();
+        text::LineEnding::normalize(&mut query);
         if !case_sensitive && !query.is_ascii() {
             // AhoCorasickBuilder doesn't support case-insensitive search with unicode characters
             // Fallback to regex search as recommended by
             // https://docs.rs/aho-corasick/1.1/aho_corasick/struct.AhoCorasickBuilder.html#method.ascii_case_insensitive
-            return Self::regex(
-                regex::escape(&query),
+            return Self::escaped_regex(
+                query,
                 whole_word,
                 case_sensitive,
                 include_ignored,
-                false,
                 files_to_include,
                 files_to_exclude,
-                false,
+                match_full_paths,
                 buffers,
             );
         }
@@ -151,48 +171,150 @@ impl SearchQuery {
         match_full_paths: bool,
         buffers: Option<Vec<Entity<Buffer>>>,
     ) -> Result<Self> {
-        let mut query = query.to_string();
-        let initial_query = Arc::from(query.as_str());
-        if whole_word {
-            let mut word_query = String::new();
-            if let Some(first) = query.get(0..1) {
-                if WORD_MATCH_TEST.is_match(first).is_ok_and(|x| !x) {
-                    word_query.push_str("\\b");
-                }
-            }
-            word_query.push_str(&query);
-            if let Some(last) = query.get(query.len() - 1..) {
-                if WORD_MATCH_TEST.is_match(last).is_ok_and(|x| !x) {
-                    word_query.push_str("\\b");
-                }
-            }
-            query = word_query
-        }
-
-        let multiline = query.contains('\n') || query.contains("\\n");
-        let regex = RegexBuilder::new(&query)
-            .case_insensitive(!case_sensitive)
-            .build()?;
+        let query = query.to_string();
         let inner = SearchInputs {
-            query: initial_query,
-            files_to_exclude,
+            query: Arc::from(query.as_str()),
             files_to_include,
+            files_to_exclude,
             match_full_paths,
             buffers,
         };
+        Self::build_regex(
+            query,
+            whole_word,
+            case_sensitive,
+            include_ignored,
+            one_match_per_line,
+            inner,
+            false,
+        )
+    }
+
+    /// Create a regex query from a literal string, escaping any regex
+    /// metacharacters so that the resulting query matches the literal text.
+    ///
+    /// Unlike `regex`, the query stored on the resulting `SearchQuery` is the
+    /// original unescaped text, so `as_str` returns what the user typed.
+    pub fn escaped_regex(
+        query: impl ToString,
+        whole_word: bool,
+        case_sensitive: bool,
+        include_ignored: bool,
+        files_to_include: PathMatcher,
+        files_to_exclude: PathMatcher,
+        match_full_paths: bool,
+        buffers: Option<Vec<Entity<Buffer>>>,
+    ) -> Result<Self> {
+        let mut query = query.to_string();
+        text::LineEnding::normalize(&mut query);
+        let inner = SearchInputs {
+            query: Arc::from(query.as_str()),
+            files_to_include,
+            files_to_exclude,
+            match_full_paths,
+            buffers,
+        };
+        Self::build_regex(
+            regex::escape(&query),
+            whole_word,
+            case_sensitive,
+            include_ignored,
+            false,
+            inner,
+            true,
+        )
+    }
+
+    fn build_regex(
+        mut pattern: String,
+        whole_word: bool,
+        mut case_sensitive: bool,
+        include_ignored: bool,
+        one_match_per_line: bool,
+        inner: SearchInputs,
+        escaped: bool,
+    ) -> Result<Self> {
+        if let Some((case_sensitive_from_pattern, new_pattern)) =
+            Self::case_sensitive_from_pattern(&pattern)
+        {
+            case_sensitive = case_sensitive_from_pattern;
+            pattern = new_pattern
+        }
+
+        if whole_word {
+            let mut word_pattern = String::new();
+            if let Some(first) = pattern.get(0..1)
+                && WORD_MATCH_TEST.is_match(first).is_ok_and(|x| !x)
+            {
+                word_pattern.push_str("\\b");
+            }
+            word_pattern.push_str(&pattern);
+            if let Some(last) = pattern.get(pattern.len() - 1..)
+                && WORD_MATCH_TEST.is_match(last).is_ok_and(|x| !x)
+            {
+                word_pattern.push_str("\\b");
+            }
+            pattern = word_pattern
+        }
+
+        let regex = RegexBuilder::new(&pattern)
+            .case_insensitive(!case_sensitive)
+            .multi_line(true)
+            .crlf(true)
+            .build()?;
         Ok(Self::Regex {
             regex,
             replacement: None,
-            multiline,
+            replacement_template: None,
             whole_word,
             case_sensitive,
             include_ignored,
             inner,
             one_match_per_line,
+            escaped,
         })
     }
 
-    pub fn from_proto(message: proto::SearchQuery) -> Result<Self> {
+    /// Extracts case sensitivity settings from pattern items in the provided
+    /// query and returns the same query, with the pattern items removed.
+    ///
+    /// The following pattern modifiers are supported:
+    ///
+    /// - `\c` (case_sensitive: false)
+    /// - `\C` (case_sensitive: true)
+    ///
+    /// If no pattern item were found, `None` will be returned.
+    fn case_sensitive_from_pattern(query: &str) -> Option<(bool, String)> {
+        if !(query.contains("\\c") || query.contains("\\C")) {
+            return None;
+        }
+
+        let mut was_escaped = false;
+        let mut new_query = String::new();
+        let mut is_case_sensitive = None;
+
+        for c in query.chars() {
+            if was_escaped {
+                if c == 'c' {
+                    is_case_sensitive = Some(false);
+                } else if c == 'C' {
+                    is_case_sensitive = Some(true);
+                } else {
+                    new_query.push('\\');
+                    new_query.push(c);
+                }
+                was_escaped = false
+            } else if c == '\\' {
+                was_escaped = true
+            } else {
+                new_query.push(c);
+            }
+        }
+
+        is_case_sensitive.map(|c| (c, new_query))
+    }
+
+    pub fn from_proto(message: proto::SearchQuery, path_style: PathStyle) -> Result<Self> {
         let files_to_include = if message.files_to_include.is_empty() {
             message
                 .files_to_include_legacy
@@ -224,8 +346,8 @@ impl SearchQuery {
                 message.case_sensitive,
                 message.include_ignored,
                 false,
-                PathMatcher::new(files_to_include)?,
-                PathMatcher::new(files_to_exclude)?,
+                PathMatcher::new(files_to_include, path_style)?,
+                PathMatcher::new(files_to_exclude, path_style)?,
                 message.match_full_paths,
                 None, // search opened only don't need search remote
             )
@@ -235,41 +357,44 @@ impl SearchQuery {
                 message.whole_word,
                 message.case_sensitive,
                 message.include_ignored,
-                PathMatcher::new(files_to_include)?,
-                PathMatcher::new(files_to_exclude)?,
-                false,
+                PathMatcher::new(files_to_include, path_style)?,
+                PathMatcher::new(files_to_exclude, path_style)?,
+                message.match_full_paths,
                 None, // search opened only don't need search remote
             )
         }
     }
 
     pub fn with_replacement(mut self, new_replacement: String) -> Self {
-        match self {
-            Self::Text {
-                ref mut replacement,
-                ..
-            }
-            | Self::Regex {
-                ref mut replacement,
+        match &mut self {
+            Self::Text { replacement, .. } => *replacement = Some(new_replacement),
+            Self::Regex {
+                regex,
+                replacement,
+                replacement_template,
+                escaped,
                 ..
             } => {
+                // Prepared here rather than in `replacement_for`, which runs for every hit.
+                *replacement_template =
+                    (!*escaped).then(|| prepare_replacement_template(regex, &new_replacement));
                 *replacement = Some(new_replacement);
-                self
             }
         }
+        self
     }
 
     pub fn to_proto(&self) -> proto::SearchQuery {
-        let files_to_include = self.files_to_include().sources().to_vec();
-        let files_to_exclude = self.files_to_exclude().sources().to_vec();
+        let mut files_to_include = self.files_to_include().sources();
+        let mut files_to_exclude = self.files_to_exclude().sources();
         proto::SearchQuery {
             query: self.as_str().to_string(),
             regex: self.is_regex(),
             whole_word: self.whole_word(),
             case_sensitive: self.case_sensitive(),
             include_ignored: self.include_ignored(),
-            files_to_include: files_to_include.clone(),
-            files_to_exclude: files_to_exclude.clone(),
+            files_to_include: files_to_include.clone().map(ToOwned::to_owned).collect(),
+            files_to_exclude: files_to_exclude.clone().map(ToOwned::to_owned).collect(),
             match_full_paths: self.match_full_paths(),
             // Populate legacy fields for backwards compatibility
             files_to_include_legacy: files_to_include.join(","),
@@ -277,41 +402,35 @@ impl SearchQuery {
         }
     }
 
-    pub(crate) fn detect(
+    pub async fn detect(
         &self,
-        mut reader: BufReader<Box<dyn Read + Send + Sync>>,
-    ) -> Result<bool> {
-        if self.as_str().is_empty() {
-            return Ok(false);
+        reader: &mut (dyn Read + Send),
+    ) -> Result<Option<MatchPositionHint>> {
+        let query_str = self.as_str();
+        if query_str.is_empty() {
+            return Ok(None);
         }
 
         match self {
+            Self::Text { search, .. } if !query_str.contains('\n') => {
+                detect_single_line(search, reader).await
+            }
             Self::Text { search, .. } => {
-                let mat = search.stream_find_iter(reader).next();
-                match mat {
-                    Some(Ok(_)) => Ok(true),
-                    Some(Err(err)) => Err(err.into()),
-                    None => Ok(false),
+                let mut text = read_to_string(reader).await?;
+                text::LineEnding::normalize(&mut text);
+                if search.is_match(&text) {
+                    Ok(Some(MatchPositionHint::default()))
+                } else {
+                    Ok(None)
                 }
             }
-            Self::Regex {
-                regex, multiline, ..
-            } => {
-                if *multiline {
-                    let mut text = String::new();
-                    if let Err(err) = reader.read_to_string(&mut text) {
-                        Err(err.into())
-                    } else {
-                        Ok(regex.find(&text)?.is_some())
-                    }
+            Self::Regex { regex, .. } => {
+                let mut text = read_to_string(reader).await?;
+                text::LineEnding::normalize(&mut text);
+                if let Some(m) = regex.find(&text)? {
+                    Ok(Some(MatchPositionHint::ByteOffset(m.start())))
                 } else {
-                    for line in reader.lines() {
-                        let line = line?;
-                        if regex.find(&line)?.is_some() {
-                            return Ok(true);
-                        }
-                    }
-                    Ok(false)
+                    Ok(None)
                 }
             }
         }
@@ -324,30 +443,42 @@ impl SearchQuery {
             }
         }
     }
-    /// Replaces search hits if replacement is set. `text` is assumed to be a string that matches this `SearchQuery` exactly, without any leftovers on either side.
-    pub fn replacement_for<'a>(&self, text: &'a str) -> Option<Cow<'a, str>> {
+    /// Expands `hit` against its line so lookaround assertions retain context.
+    pub fn replacement_for<'a>(&self, line: &'a str, hit: Range<usize>) -> Option<Cow<'a, str>> {
         match self {
-            SearchQuery::Text { replacement, .. } => replacement.clone().map(Cow::from),
+            SearchQuery::Text { replacement, .. }
+            | SearchQuery::Regex {
+                replacement,
+                escaped: true,
+                ..
+            } => replacement.clone().map(Cow::from),
+
             SearchQuery::Regex {
-                regex, replacement, ..
+                regex,
+                replacement_template: Some(replacement),
+                escaped: false,
+                ..
             } => {
-                if let Some(replacement) = replacement {
-                    static TEXT_REPLACEMENT_SPECIAL_CHARACTERS_REGEX: LazyLock<Regex> =
-                        LazyLock::new(|| Regex::new(r"\\\\|\\n|\\t").unwrap());
-                    let replacement = TEXT_REPLACEMENT_SPECIAL_CHARACTERS_REGEX.replace_all(
-                        replacement,
-                        |c: &Captures| match c.get(0).unwrap().as_str() {
-                            r"\\" => "\\",
-                            r"\n" => "\n",
-                            r"\t" => "\t",
-                            x => unreachable!("Unexpected escape sequence: {}", x),
-                        },
-                    );
-                    Some(regex.replace(text, replacement))
-                } else {
-                    None
-                }
+                let captures = regex
+                    .captures_from_pos(line, hit.start)
+                    .ok()
+                    .flatten()
+                    .filter(|captures| captures.get(0).is_some_and(|m| m.range() == hit));
+                let Some(captures) = captures else {
+                    // The pattern is not guaranteed to match the whole line, for instance when
+                    // searching within a selection that starts or ends mid-line, so fall back to
+                    // matching the hit on its own.
+                    return Some(regex.replace(line.get(hit)?, replacement));
+                };
+                let mut replaced = String::new();
+                captures.expand(replacement, &mut replaced);
+                Some(Cow::Owned(replaced))
             }
+
+            SearchQuery::Regex {
+                replacement_template: None,
+                ..
+            } => None,
         }
     }
 
@@ -406,42 +537,31 @@ impl SearchQuery {
             }
 
             Self::Regex {
-                regex, multiline, ..
+                regex,
+                one_match_per_line,
+                ..
             } => {
-                if *multiline {
-                    let text = rope.to_string();
-                    for (ix, mat) in regex.find_iter(&text).enumerate() {
-                        if (ix + 1) % YIELD_INTERVAL == 0 {
-                            yield_now().await;
-                        }
-
-                        if let Ok(mat) = mat {
-                            matches.push(mat.start()..mat.end());
-                        }
+                let text = rope.to_string();
+                let mut seen_lines = BTreeSet::default();
+                for (ix, mat) in regex.find_iter(&text).enumerate() {
+                    if (ix + 1) % YIELD_INTERVAL == 0 {
+                        yield_now().await;
                     }
-                } else {
-                    let mut line = String::new();
-                    let mut line_offset = 0;
-                    for (chunk_ix, chunk) in rope.chunks().chain(["\n"]).enumerate() {
-                        if (chunk_ix + 1) % YIELD_INTERVAL == 0 {
-                            yield_now().await;
-                        }
 
-                        for (newline_ix, text) in chunk.split('\n').enumerate() {
-                            if newline_ix > 0 {
-                                for mat in regex.find_iter(&line).flatten() {
-                                    let start = line_offset + mat.start();
-                                    let end = line_offset + mat.end();
-                                    matches.push(start..end);
-                                    if self.one_match_per_line() == Some(true) {
-                                        break;
-                                    }
-                                }
-
-                                line_offset += line.len() + 1;
-                                line.clear();
-                            }
-                            line.push_str(text);
+                    if let std::result::Result::Ok(mat) = mat {
+                        let should_push = if *one_match_per_line {
+                            // Ensure that only one match per line is returned.
+                            // Match offsets are relative to `text`, so convert
+                            // them to buffer offsets before looking up the row,
+                            // otherwise we could end up marking rows before
+                            // `subrange` as seen.
+                            let pos = buffer.offset_to_point(range_offset + mat.start());
+                            seen_lines.insert(pos.row)
+                        } else {
+                            true
+                        };
+                        if should_push {
+                            matches.push(mat.start()..mat.end());
                         }
                     }
                 }
@@ -488,6 +608,10 @@ impl SearchQuery {
         matches!(self, Self::Regex { .. })
     }
 
+    pub fn replacement_requires_context(&self) -> bool {
+        matches!(self, Self::Regex { escaped: false, .. })
+    }
+
     pub fn files_to_include(&self) -> &PathMatcher {
         self.as_inner().files_to_include()
     }
@@ -505,8 +629,8 @@ impl SearchQuery {
     }
 
     pub fn filters_path(&self) -> bool {
-        !(self.files_to_exclude().sources().is_empty()
-            && self.files_to_include().sources().is_empty())
+        !(self.files_to_exclude().sources().next().is_none()
+            && self.files_to_include().sources().next().is_none())
     }
 
     pub fn match_full_paths(&self) -> bool {
@@ -515,12 +639,12 @@ impl SearchQuery {
 
     /// Check match full paths to determine whether you're required to pass a fully qualified
     /// project path (starts with a project root).
-    pub fn match_path(&self, file_path: &Path) -> bool {
-        let mut path = file_path.to_path_buf();
+    pub fn match_path(&self, file_path: &RelPath) -> bool {
+        let mut path = file_path.to_rel_path_buf();
         loop {
             if self.files_to_exclude().is_match(&path) {
                 return false;
-            } else if self.files_to_include().sources().is_empty()
+            } else if self.files_to_include().sources().next().is_none()
                 || self.files_to_include().is_match(&path)
             {
                 return true;
@@ -535,65 +659,337 @@ impl SearchQuery {
         }
     }
 
-    /// Whether this search should replace only one match per line, instead of
-    /// all matches.
-    /// Returns `None` for text searches, as only regex searches support this
-    /// option.
-    pub fn one_match_per_line(&self) -> Option<bool> {
-        match self {
-            Self::Regex {
-                one_match_per_line, ..
-            } => Some(*one_match_per_line),
-            Self::Text { .. } => None,
+    pub fn search_str(&self, text: &str) -> Vec<Range<usize>> {
+        if self.as_str().is_empty() {
+            return Vec::new();
         }
+
+        let is_word_char = |c: char| c.is_alphanumeric() || c == '_';
+
+        let mut matches = Vec::new();
+        match self {
+            Self::Text {
+                search, whole_word, ..
+            } => {
+                for mat in search.find_iter(text.as_bytes()) {
+                    if *whole_word {
+                        let prev_char = text[..mat.start()].chars().last();
+                        let next_char = text[mat.end()..].chars().next();
+                        if prev_char.is_some_and(&is_word_char)
+                            || next_char.is_some_and(&is_word_char)
+                        {
+                            continue;
+                        }
+                    }
+                    matches.push(mat.start()..mat.end());
+                }
+            }
+            Self::Regex { regex, .. } => {
+                for mat in regex.find_iter(text).flatten() {
+                    matches.push(mat.start()..mat.end());
+                }
+            }
+        }
+        matches
     }
+}
+
+/// Resolves the escape sequences supported in replacements and delimits capture references, so
+/// that `Captures::expand` can use the result for every hit as is.
+fn prepare_replacement_template(regex: &Regex, replacement: &str) -> String {
+    static TEXT_REPLACEMENT_SPECIAL_CHARACTERS_REGEX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\\\\|\\n|\\t").unwrap());
+    let replacement =
+        TEXT_REPLACEMENT_SPECIAL_CHARACTERS_REGEX.replace_all(replacement, |c: &Captures<str>| {
+            match c.get(0).unwrap().as_str() {
+                r"\\" => "\\",
+                r"\n" => "\n",
+                r"\t" => "\t",
+                x => unreachable!("Unexpected escape sequence: {}", x),
+            }
+        });
+    delimit_capture_references(regex, &replacement).into_owned()
+}
+
+/// `fancy_regex` reads an unbraced capture reference up to the first character that is neither a
+/// Unicode alphanumeric nor `_`, so `$1ème` refers to a group named `1ème` and expands to nothing.
+/// Unless such a group exists, end the reference before its first non-ASCII character by rewriting
+/// it as `${1}ème`. Every other reference is left for `fancy_regex` to interpret.
+fn delimit_capture_references<'a>(regex: &Regex, replacement: &'a str) -> Cow<'a, str> {
+    let mut delimited = String::new();
+    let mut copied_len = 0;
+    let mut search_start = 0;
+    while let Some(offset) = replacement[search_start..].find('$') {
+        let name_start = search_start + offset + 1;
+        let rest = &replacement[name_start..];
+        if rest.starts_with('$') {
+            search_start = name_start + 1;
+            continue;
+        }
+        let name_len = rest
+            .find(|character: char| !(character.is_alphanumeric() || character == '_'))
+            .unwrap_or(rest.len());
+        let name_end = name_start + name_len;
+        search_start = name_end;
+        let name = &rest[..name_len];
+        let ascii_len = name
+            .find(|character: char| !character.is_ascii())
+            .unwrap_or(name_len);
+        if ascii_len == 0 || ascii_len == name_len {
+            continue;
+        }
+        // `Expander::check` looks up a single name, whereas `Regex::capture_names` lists every
+        // group. It allocates an error when the name is missing, so this must not run per hit.
+        let reference = &replacement[name_start - 1..name_end];
+        if Expander::default().check(reference, regex).is_ok() {
+            continue;
+        }
+        let ascii_end = name_start + ascii_len;
+        delimited.push_str(&replacement[copied_len..name_start]);
+        delimited.push('{');
+        delimited.push_str(&replacement[name_start..ascii_end]);
+        delimited.push('}');
+        copied_len = ascii_end;
+    }
+    if delimited.is_empty() {
+        Cow::Borrowed(replacement)
+    } else {
+        delimited.push_str(&replacement[copied_len..]);
+        Cow::Owned(delimited)
+    }
+}
+
+async fn detect_single_line(
+    search: &AhoCorasick,
+    reader: &mut (dyn Read + Send),
+) -> Result<Option<MatchPositionHint>> {
+    const BLOCK_BYTES: usize = 64 * 1024;
+    let batch_size = search.max_pattern_len().max(BLOCK_BYTES);
+    let carry_len = search.max_pattern_len().saturating_sub(1).max(3);
+    let mut block = vec![0; BLOCK_BYTES];
+    let mut window = TextSearchWindow::default();
+    loop {
+        let batch_end = window.batch_start
+            + if window.first_match.is_some() {
+                BLOCK_BYTES
+            } else {
+                batch_size
+            };
+        let limit = (batch_end - window.bytes.len()).min(BLOCK_BYTES);
+        let read_result = match reader.read(&mut block[..limit]) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result,
+        };
+        if let std::result::Result::Ok(read) = read_result {
+            window.extend(&block[..read], batch_size + carry_len)?;
+            if read > 0 && window.bytes.len() < batch_end {
+                yield_now().await;
+                continue;
+            }
+        }
+        let line_end = window.find_matching_line_end(search);
+        window.validate_prefix(line_end, read_result.is_err())?;
+        if line_end.is_some() {
+            return Ok(window.first_match);
+        }
+        if read_result? == 0 {
+            if window.validated_len < window.bytes.len() {
+                return Err(invalid_data());
+            }
+            return Ok(window.first_match);
+        }
+        window.retain_suffix(if window.first_match.is_some() {
+            3
+        } else {
+            carry_len
+        });
+        yield_now().await;
+    }
+}
+
+#[derive(Default)]
+struct TextSearchWindow {
+    bytes: Vec<u8>,
+    batch_start: usize,
+    validated_len: usize,
+    lines_before_window: usize,
+    first_match: Option<MatchPositionHint>,
+}
+
+impl TextSearchWindow {
+    fn extend(&mut self, bytes: &[u8], max_capacity: usize) -> Result<()> {
+        if self.bytes.len() + bytes.len() > self.bytes.capacity() {
+            let capacity = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(self.bytes.len() + bytes.len())
+                .min(max_capacity);
+            self.bytes.try_reserve_exact(capacity - self.bytes.len())?;
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn find_matching_line_end(&mut self, search: &AhoCorasick) -> Option<usize> {
+        let start = if self.first_match.is_some() {
+            self.batch_start
+        } else {
+            let found = search.find(&self.bytes)?;
+            let line = self.lines_before_window + count_newlines(&self.bytes[..found.start()]);
+            self.first_match = Some(MatchPositionHint::Line(
+                u32::try_from(line).unwrap_or(u32::MAX),
+            ));
+            found.end()
+        };
+        self.bytes[start..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map(|offset| start + offset + 1)
+    }
+
+    fn validate_prefix(&mut self, line_end: Option<usize>, read_failed: bool) -> Result<()> {
+        let validation_end = line_end.unwrap_or_else(|| {
+            if read_failed {
+                self.bytes
+                    .iter()
+                    .rposition(|&byte| byte == b'\n')
+                    .map_or(self.validated_len, |offset| {
+                        (offset + 1).max(self.validated_len)
+                    })
+            } else {
+                self.bytes.len()
+            }
+        });
+        self.validated_len +=
+            match std::str::from_utf8(&self.bytes[self.validated_len..validation_end]) {
+                Err(error) if error.error_len().is_some() => return Err(invalid_data()),
+                Err(error) => error.valid_up_to(),
+                _ => validation_end - self.validated_len,
+            };
+        Ok(())
+    }
+
+    fn retain_suffix(&mut self, length: usize) {
+        let consumed = self.bytes.len().saturating_sub(length);
+        self.lines_before_window += count_newlines(&self.bytes[..consumed]);
+        self.bytes.drain(..consumed);
+        self.batch_start = self.bytes.len();
+        self.validated_len -= consumed;
+    }
+}
+
+async fn read_to_string(reader: &mut (dyn Read + Send)) -> Result<String> {
+    const BLOCK_BYTES: usize = 64 * 1024;
+    let mut bytes = Vec::new();
+    loop {
+        let bytes_read = (&mut *reader)
+            .take(BLOCK_BYTES as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes_read < BLOCK_BYTES {
+            return String::from_utf8(bytes).map_err(|_| invalid_data());
+        }
+        yield_now().await;
+    }
+}
+
+fn count_newlines(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&byte| byte == b'\n').count()
+}
+
+fn invalid_data() -> anyhow::Error {
+    anyhow::Error::from(io::Error::from(io::ErrorKind::InvalidData))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::SearchQuery;
+    use util::paths::PathMatcher;
 
-    #[test]
-    fn path_matcher_creation_for_valid_paths() {
-        for valid_path in [
-            "file",
-            "Cargo.toml",
-            ".DS_Store",
-            "~/dir/another_dir/",
-            "./dir/file",
-            "dir/[a-z].txt",
-            "../dir/filé",
-        ] {
-            let path_matcher = PathMatcher::new(&[valid_path.to_owned()]).unwrap_or_else(|e| {
-                panic!("Valid path {valid_path} should be accepted, but got: {e}")
-            });
-            assert!(
-                path_matcher.is_match(valid_path),
-                "Path matcher for valid path {valid_path} should match itself"
-            )
-        }
+    fn regex_query(pattern: &str, replacement: &str) -> SearchQuery {
+        SearchQuery::regex(
+            pattern,
+            false,
+            true,
+            false,
+            false,
+            PathMatcher::default(),
+            PathMatcher::default(),
+            false,
+            None,
+        )
+        .unwrap()
+        .with_replacement(replacement.to_string())
+    }
+
+    fn replace_first_hit(pattern: &str, replacement: &str, line: &str) -> Option<String> {
+        let query = regex_query(pattern, replacement);
+        let hit = query.search_str(line).into_iter().next()?;
+        query
+            .replacement_for(line, hit)
+            .map(|replacement| replacement.into_owned())
     }
 
     #[test]
-    fn path_matcher_creation_for_globs() {
-        for invalid_glob in ["dir/[].txt", "dir/[a-z.txt", "dir/{file"] {
-            match PathMatcher::new(&[invalid_glob.to_owned()]) {
-                Ok(_) => panic!("Invalid glob {invalid_glob} should not be accepted"),
-                Err(_expected) => {}
-            }
-        }
+    fn test_replacement_for_capture_reference_followed_by_non_ascii_text() {
+        assert_eq!(
+            replace_first_hit(r"(\d+)e", "$1ème", "2e étage").as_deref(),
+            Some("2ème")
+        );
+        assert_eq!(
+            replace_first_hit(r"(\d+)e", "${1}ème", "2e étage").as_deref(),
+            Some("2ème")
+        );
+        assert_eq!(
+            replace_first_hit(r"(?<number>\d+)e", "$numberème", "2e étage").as_deref(),
+            Some("2ème")
+        );
+    }
 
-        for valid_glob in [
-            "dir/?ile",
-            "dir/*.txt",
-            "dir/**/file",
-            "dir/[a-z].txt",
-            "{dir,file}",
+    #[test]
+    fn test_replacement_for_capture_reference_when_hit_does_not_match_in_line() {
+        // The lookbehind keeps the pattern from matching at the hit within the line, which
+        // exercises the fallback that matches the hit on its own.
+        let query = regex_query(r"(?<!x)(\d+)e", "$1ème");
+        let line = "x2e";
+        let hit = 1..line.len();
+        assert_eq!(query.replacement_for(line, hit).as_deref(), Some("2ème"));
+    }
+
+    #[test]
+    fn test_with_replacement_prepares_the_replacement_again() {
+        let query = regex_query(r"(\d+)e", "$1ème");
+        assert_eq!(query.replacement(), Some("$1ème"));
+        assert_eq!(query.replacement_for("2e", 0..2).as_deref(), Some("2ème"));
+
+        let query = query.with_replacement(r"$1è\t".to_string());
+        assert_eq!(query.replacement(), Some(r"$1è\t"));
+        assert_eq!(query.replacement_for("2e", 0..2).as_deref(), Some("2è\t"));
+    }
+
+    #[test]
+    fn test_replacement_for_keeps_other_capture_reference_syntax() {
+        for (pattern, replacement, line, expected) in [
+            // Braced references look up a group by name before trying it as an index.
+            (r"(?<2>a)b", "${2}", "ab", "a"),
+            (r"(?<02>a)(b)", "${02}", "ab", "a"),
+            // Braces around anything but a name are literal text.
+            (r"(a)", "${x:-default}", "a", "${x:-default}"),
+            (r"(a)", "${${${", "a", "${${${"),
+            (r"(a)", "$$1ème", "a", "$1ème"),
+            // An unbraced reference that names an existing group is used whole.
+            (r"(?<1ème>a)(b)", "$1ème", "ab", "a"),
+            (r"(?<aé>x)?(y)", "[$aé]", "y", "[]"),
+            (r"(?<数>\d+)", "$数", "12", "12"),
+            // ASCII word characters still extend an unbraced reference.
+            (r"old_(\w+)", "$1_old", "old_name", ""),
+            (r"old_(\w+)", "${1}_old", "old_name", "name_old"),
         ] {
-            match PathMatcher::new(&[valid_glob.to_owned()]) {
-                Ok(_expected) => {}
-                Err(e) => panic!("Valid glob should be accepted, but got: {e}"),
-            }
+            assert_eq!(
+                replace_first_hit(pattern, replacement, line).as_deref(),
+                Some(expected),
+                "replacing {pattern:?} with {replacement:?} in {line:?}"
+            );
         }
     }
 }

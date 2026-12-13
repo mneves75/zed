@@ -1,6 +1,9 @@
 #![allow(unused, dead_code)]
 use gpui::{Hsla, Length};
-use std::sync::Arc;
+use std::{
+    cell::LazyCell,
+    sync::{Arc, LazyLock, OnceLock},
+};
 use theme::{Theme, ThemeColors, ThemeRegistry};
 use ui::{
     IntoElement, RenderOnce, component_prelude::Documented, prelude::*, utils::inner_corner_radius,
@@ -22,6 +25,15 @@ pub struct ThemePreviewTile {
     style: ThemePreviewStyle,
 }
 
+static CHILD_RADIUS: LazyLock<Pixels> = LazyLock::new(|| {
+    inner_corner_radius(
+        ThemePreviewTile::ROOT_RADIUS,
+        ThemePreviewTile::ROOT_BORDER,
+        ThemePreviewTile::ROOT_PADDING,
+        ThemePreviewTile::CHILD_BORDER,
+    )
+});
+
 impl ThemePreviewTile {
     pub const SKELETON_HEIGHT_DEFAULT: Pixels = px(2.);
     pub const SIDEBAR_SKELETON_ITEM_COUNT: usize = 8;
@@ -30,14 +42,6 @@ impl ThemePreviewTile {
     pub const ROOT_BORDER: Pixels = px(2.0);
     pub const ROOT_PADDING: Pixels = px(2.0);
     pub const CHILD_BORDER: Pixels = px(1.0);
-    pub const CHILD_RADIUS: std::cell::LazyCell<Pixels> = std::cell::LazyCell::new(|| {
-        inner_corner_radius(
-            Self::ROOT_RADIUS,
-            Self::ROOT_BORDER,
-            Self::ROOT_PADDING,
-            Self::CHILD_BORDER,
-        )
-    });
 
     pub fn new(theme: Arc<Theme>, seed: f32) -> Self {
         Self {
@@ -83,13 +87,13 @@ impl ThemePreviewTile {
         let colors = theme.colors();
         let syntax = theme.syntax();
 
-        let keyword_color = syntax.get("keyword").color;
-        let function_color = syntax.get("function").color;
-        let string_color = syntax.get("string").color;
-        let comment_color = syntax.get("comment").color;
-        let variable_color = syntax.get("variable").color;
-        let type_color = syntax.get("type").color;
-        let punctuation_color = syntax.get("punctuation").color;
+        let keyword_color = syntax.style_for_name("keyword").and_then(|s| s.color);
+        let function_color = syntax.style_for_name("function").and_then(|s| s.color);
+        let string_color = syntax.style_for_name("string").and_then(|s| s.color);
+        let comment_color = syntax.style_for_name("comment").and_then(|s| s.color);
+        let variable_color = syntax.style_for_name("variable").and_then(|s| s.color);
+        let type_color = syntax.style_for_name("type").and_then(|s| s.color);
+        let punctuation_color = syntax.style_for_name("punctuation").and_then(|s| s.color);
 
         let syntax_colors = [
             keyword_color,
@@ -125,7 +129,7 @@ impl ThemePreviewTile {
             syntax_colors[idx].unwrap_or(colors.text)
         };
 
-        let line_count = 13;
+        let line_count = 10;
 
         let lines = (0..line_count)
             .map(|line_idx| {
@@ -143,7 +147,7 @@ impl ThemePreviewTile {
                     })
                     .collect::<Vec<_>>();
 
-                h_flex().gap(px(2.)).ml(relative(indent)).children(blocks)
+                h_flex().gap_0p5().ml(relative(indent)).children(blocks)
             })
             .collect::<Vec<_>>();
 
@@ -156,14 +160,16 @@ impl ThemePreviewTile {
         width: impl Into<Length> + Clone,
         skeleton_height: impl Into<Length>,
     ) -> impl IntoElement {
-        div()
+        v_flex()
             .h_full()
             .w(width)
-            .border_r(px(1.))
-            .border_color(colors.border_transparent)
+            .p_2()
+            .gap_1()
             .bg(colors.panel_background)
-            .child(v_flex().p_2().size_full().gap_1().children(
-                Self::render_sidebar_skeleton_items(seed, colors, skeleton_height.into()),
+            .children(Self::render_sidebar_skeleton_items(
+                seed,
+                colors,
+                skeleton_height.into(),
             ))
     }
 
@@ -172,18 +178,16 @@ impl ThemePreviewTile {
         theme: Arc<Theme>,
         skeleton_height: impl Into<Length>,
     ) -> impl IntoElement {
-        v_flex().h_full().flex_grow().child(
-            div()
-                .size_full()
-                .overflow_hidden()
-                .bg(theme.colors().editor_background)
-                .p_2()
-                .child(Self::render_pseudo_code_skeleton(
-                    seed,
-                    theme,
-                    skeleton_height.into(),
-                )),
-        )
+        div()
+            .p_2()
+            .size_full()
+            .overflow_hidden()
+            .bg(theme.colors().editor_background)
+            .child(Self::render_pseudo_code_skeleton(
+                seed,
+                theme,
+                skeleton_height.into(),
+            ))
     }
 
     pub fn render_editor(
@@ -193,8 +197,8 @@ impl ThemePreviewTile {
         skeleton_height: impl Into<Length> + Clone,
     ) -> impl IntoElement {
         div()
-            .size_full()
             .flex()
+            .size_full()
             .bg(theme.colors().background.alpha(1.00))
             .child(Self::render_sidebar(
                 seed,
@@ -202,16 +206,16 @@ impl ThemePreviewTile {
                 sidebar_width,
                 skeleton_height.clone(),
             ))
-            .child(Self::render_pane(seed, theme, skeleton_height.clone()))
+            .child(Self::render_pane(seed, theme, skeleton_height))
     }
 
     fn render_borderless(seed: f32, theme: Arc<Theme>) -> impl IntoElement {
-        return Self::render_editor(
+        Self::render_editor(
             seed,
             theme,
             Self::SIDEBAR_WIDTH_DEFAULT,
             Self::SKELETON_HEIGHT_DEFAULT,
-        );
+        )
     }
 
     fn render_border(seed: f32, theme: Arc<Theme>) -> impl IntoElement {
@@ -222,7 +226,7 @@ impl ThemePreviewTile {
             .child(
                 div()
                     .size_full()
-                    .rounded(*Self::CHILD_RADIUS)
+                    .rounded(*CHILD_RADIUS)
                     .border(Self::CHILD_BORDER)
                     .border_color(theme.colors().border)
                     .child(Self::render_editor(
@@ -242,7 +246,7 @@ impl ThemePreviewTile {
     ) -> impl IntoElement {
         let sidebar_width = relative(0.20);
 
-        return div()
+        div()
             .size_full()
             .p(Self::ROOT_PADDING)
             .rounded(Self::ROOT_RADIUS)
@@ -250,13 +254,13 @@ impl ThemePreviewTile {
                 h_flex()
                     .size_full()
                     .relative()
-                    .rounded(*Self::CHILD_RADIUS)
+                    .rounded(*CHILD_RADIUS)
                     .border(Self::CHILD_BORDER)
                     .border_color(border_color)
                     .overflow_hidden()
                     .child(div().size_full().child(Self::render_editor(
                         seed,
-                        theme.clone(),
+                        theme,
                         sidebar_width,
                         Self::SKELETON_HEIGHT_DEFAULT,
                     )))
@@ -274,7 +278,7 @@ impl ThemePreviewTile {
                             )),
                     ),
             )
-            .into_any_element();
+            .into_any_element()
     }
 }
 
@@ -311,11 +315,11 @@ impl Component for ThemePreviewTile {
         "Theme Preview Tile"
     }
 
-    fn description() -> Option<&'static str> {
-        Some(Self::DOCS)
+    fn description() -> &'static str {
+        Self::DOCS
     }
 
-    fn preview(_window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    fn preview(_window: &mut Window, cx: &mut App) -> AnyElement {
         let theme_registry = ThemeRegistry::global(cx);
 
         let one_dark = theme_registry.get("One Dark");
@@ -325,54 +329,48 @@ impl Component for ThemePreviewTile {
 
         let themes_to_preview = vec![
             one_dark.clone().ok(),
-            one_light.clone().ok(),
-            gruvbox_dark.clone().ok(),
-            gruvbox_light.clone().ok(),
+            one_light.ok(),
+            gruvbox_dark.ok(),
+            gruvbox_light.ok(),
         ]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
 
-        Some(
-            v_flex()
-                .gap_6()
-                .p_4()
-                .children({
-                    if let Some(one_dark) = one_dark.ok() {
-                        vec![example_group(vec![single_example(
-                            "Default",
-                            div()
-                                .w(px(240.))
-                                .h(px(180.))
-                                .child(ThemePreviewTile::new(one_dark.clone(), 0.42))
-                                .into_any_element(),
-                        )])]
-                    } else {
-                        vec![]
-                    }
-                })
-                .child(
-                    example_group(vec![single_example(
-                        "Default Themes",
-                        h_flex()
-                            .gap_4()
-                            .children(
-                                themes_to_preview
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(_, theme)| {
-                                        div()
-                                            .w(px(200.))
-                                            .h(px(140.))
-                                            .child(ThemePreviewTile::new(theme.clone(), 0.42))
-                                    })
-                                    .collect::<Vec<_>>(),
-                            )
+        v_flex()
+            .gap_6()
+            .p_4()
+            .children({
+                if let Some(one_dark) = one_dark.ok() {
+                    vec![example_group(vec![single_example(
+                        "Default",
+                        div()
+                            .w(px(240.))
+                            .h(px(180.))
+                            .child(ThemePreviewTile::new(one_dark, 0.42))
                             .into_any_element(),
-                    )])
-                    .grow(),
-                )
-                .into_any_element(),
-        )
+                    )])]
+                } else {
+                    vec![]
+                }
+            })
+            .child(example_group(vec![single_example(
+                "Default Themes",
+                h_flex()
+                    .gap_4()
+                    .children(
+                        themes_to_preview
+                            .into_iter()
+                            .map(|theme| {
+                                div()
+                                    .w(px(200.))
+                                    .h(px(140.))
+                                    .child(ThemePreviewTile::new(theme, 0.42))
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .into_any_element(),
+            )]))
+            .into_any_element()
     }
 }

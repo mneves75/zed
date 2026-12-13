@@ -1,12 +1,19 @@
 use super::*;
-use arrayvec::ArrayVec;
+use heapless::Vec as ArrayVec;
 use std::{cmp::Ordering, mem, sync::Arc};
 
 #[derive(Clone)]
 struct StackEntry<'a, T: Item, D> {
     tree: &'a SumTree<T>,
-    index: usize,
+    index: u32,
     position: D,
+}
+
+impl<'a, T: Item, D> StackEntry<'a, T, D> {
+    #[inline]
+    fn index(&self) -> usize {
+        self.index as usize
+    }
 }
 
 impl<T: Item + fmt::Debug, D: fmt::Debug> fmt::Debug for StackEntry<'_, T, D> {
@@ -19,16 +26,16 @@ impl<T: Item + fmt::Debug, D: fmt::Debug> fmt::Debug for StackEntry<'_, T, D> {
 }
 
 #[derive(Clone)]
-pub struct Cursor<'a, T: Item, D> {
+pub struct Cursor<'a, 'b, T: Item, D> {
     tree: &'a SumTree<T>,
-    stack: ArrayVec<StackEntry<'a, T, D>, 16>,
-    position: D,
+    stack: ArrayVec<StackEntry<'a, T, D>, 16, u8>,
+    pub position: D,
     did_seek: bool,
     at_end: bool,
-    cx: &'a <T::Summary as Summary>::Context,
+    cx: <T::Summary as Summary>::Context<'b>,
 }
 
-impl<T: Item + fmt::Debug, D: fmt::Debug> fmt::Debug for Cursor<'_, T, D>
+impl<T: Item + fmt::Debug, D: fmt::Debug> fmt::Debug for Cursor<'_, '_, T, D>
 where
     T::Summary: fmt::Debug,
 {
@@ -45,15 +52,15 @@ where
 
 pub struct Iter<'a, T: Item> {
     tree: &'a SumTree<T>,
-    stack: ArrayVec<StackEntry<'a, T, ()>, 16>,
+    stack: ArrayVec<StackEntry<'a, T, ()>, 16, u8>,
 }
 
-impl<'a, T, D> Cursor<'a, T, D>
+impl<'a, 'b, T, D> Cursor<'a, 'b, T, D>
 where
     T: Item,
     D: Dimension<'a, T::Summary>,
 {
-    pub fn new(tree: &'a SumTree<T>, cx: &'a <T::Summary as Summary>::Context) -> Self {
+    pub fn new(tree: &'a SumTree<T>, cx: <T::Summary as Summary>::Context<'b>) -> Self {
         Self {
             tree,
             stack: ArrayVec::new(),
@@ -64,10 +71,10 @@ where
         }
     }
 
-    fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.did_seek = false;
         self.at_end = self.tree.is_empty();
-        self.stack.truncate(0);
+        self.stack.clear();
         self.position = D::zero(self.cx);
     }
 
@@ -93,10 +100,10 @@ where
         if let Some(entry) = self.stack.last() {
             match *entry.tree.0 {
                 Node::Leaf { ref items, .. } => {
-                    if entry.index == items.len() {
+                    if entry.index() == items.len() {
                         None
                     } else {
-                        Some(&items[entry.index])
+                        Some(&items[entry.index()])
                     }
                 }
                 _ => unreachable!(),
@@ -114,10 +121,10 @@ where
                 Node::Leaf {
                     ref item_summaries, ..
                 } => {
-                    if entry.index == item_summaries.len() {
+                    if entry.index() == item_summaries.len() {
                         None
                     } else {
-                        Some(&item_summaries[entry.index])
+                        Some(&item_summaries[entry.index()])
                     }
                 }
                 _ => unreachable!(),
@@ -131,7 +138,7 @@ where
     pub fn next_item(&self) -> Option<&'a T> {
         self.assert_did_seek();
         if let Some(entry) = self.stack.last() {
-            if entry.index == entry.tree.0.items().len() - 1 {
+            if entry.index() == entry.tree.0.items().len() - 1 {
                 if let Some(next_leaf) = self.next_leaf() {
                     Some(next_leaf.0.items().first().unwrap())
                 } else {
@@ -139,7 +146,7 @@ where
                 }
             } else {
                 match *entry.tree.0 {
-                    Node::Leaf { ref items, .. } => Some(&items[entry.index + 1]),
+                    Node::Leaf { ref items, .. } => Some(&items[entry.index() + 1]),
                     _ => unreachable!(),
                 }
             }
@@ -153,11 +160,11 @@ where
     #[track_caller]
     fn next_leaf(&self) -> Option<&'a SumTree<T>> {
         for entry in self.stack.iter().rev().skip(1) {
-            if entry.index < entry.tree.0.child_trees().len() - 1 {
+            if entry.index() < entry.tree.0.child_trees().len() - 1 {
                 match *entry.tree.0 {
                     Node::Internal {
                         ref child_trees, ..
-                    } => return Some(child_trees[entry.index + 1].leftmost_leaf()),
+                    } => return Some(child_trees[entry.index() + 1].leftmost_leaf()),
                     Node::Leaf { .. } => unreachable!(),
                 };
             }
@@ -169,7 +176,7 @@ where
     pub fn prev_item(&self) -> Option<&'a T> {
         self.assert_did_seek();
         if let Some(entry) = self.stack.last() {
-            if entry.index == 0 {
+            if entry.index() == 0 {
                 if let Some(prev_leaf) = self.prev_leaf() {
                     Some(prev_leaf.0.items().last().unwrap())
                 } else {
@@ -177,7 +184,7 @@ where
                 }
             } else {
                 match *entry.tree.0 {
-                    Node::Leaf { ref items, .. } => Some(&items[entry.index - 1]),
+                    Node::Leaf { ref items, .. } => Some(&items[entry.index() - 1]),
                     _ => unreachable!(),
                 }
             }
@@ -191,11 +198,11 @@ where
     #[track_caller]
     fn prev_leaf(&self) -> Option<&'a SumTree<T>> {
         for entry in self.stack.iter().rev().skip(1) {
-            if entry.index != 0 {
+            if entry.index() != 0 {
                 match *entry.tree.0 {
                     Node::Internal {
                         ref child_trees, ..
-                    } => return Some(child_trees[entry.index - 1].rightmost_leaf()),
+                    } => return Some(child_trees[entry.index() - 1].rightmost_leaf()),
                     Node::Leaf { .. } => unreachable!(),
                 };
             }
@@ -222,11 +229,13 @@ where
             self.position = D::zero(self.cx);
             self.at_end = self.tree.is_empty();
             if !self.tree.is_empty() {
-                self.stack.push(StackEntry {
-                    tree: self.tree,
-                    index: self.tree.0.child_summaries().len(),
-                    position: D::from_summary(self.tree.summary(), self.cx),
-                });
+                self.stack
+                    .push(StackEntry {
+                        tree: self.tree,
+                        index: self.tree.0.child_summaries().len() as u32,
+                        position: D::from_summary(self.tree.summary(), self.cx),
+                    })
+                    .unwrap_oob();
             }
         }
 
@@ -240,7 +249,7 @@ where
 
             let entry = self.stack.last_mut().unwrap();
             if !descending {
-                if entry.index == 0 {
+                if entry.index() == 0 {
                     self.stack.pop();
                     continue;
                 } else {
@@ -248,21 +257,23 @@ where
                 }
             }
 
-            for summary in &entry.tree.0.child_summaries()[..entry.index] {
+            for summary in &entry.tree.0.child_summaries()[..entry.index()] {
                 self.position.add_summary(summary, self.cx);
             }
             entry.position = self.position.clone();
 
-            descending = filter_node(&entry.tree.0.child_summaries()[entry.index]);
+            descending = filter_node(&entry.tree.0.child_summaries()[entry.index()]);
             match entry.tree.0.as_ref() {
                 Node::Internal { child_trees, .. } => {
                     if descending {
-                        let tree = &child_trees[entry.index];
-                        self.stack.push(StackEntry {
-                            position: D::zero(self.cx),
-                            tree,
-                            index: tree.0.child_summaries().len() - 1,
-                        })
+                        let tree = &child_trees[entry.index()];
+                        self.stack
+                            .push(StackEntry {
+                                position: D::zero(self.cx),
+                                tree,
+                                index: tree.0.child_summaries().len() as u32 - 1,
+                            })
+                            .unwrap_oob();
                     }
                 }
                 Node::Leaf { .. } => {
@@ -288,11 +299,13 @@ where
 
         if self.stack.is_empty() {
             if !self.at_end {
-                self.stack.push(StackEntry {
-                    tree: self.tree,
-                    index: 0,
-                    position: D::zero(self.cx),
-                });
+                self.stack
+                    .push(StackEntry {
+                        tree: self.tree,
+                        index: 0,
+                        position: D::zero(self.cx),
+                    })
+                    .unwrap_oob();
                 descend = true;
             }
             self.did_seek = true;
@@ -312,8 +325,8 @@ where
                             entry.position = self.position.clone();
                         }
 
-                        while entry.index < child_summaries.len() {
-                            let next_summary = &child_summaries[entry.index];
+                        while entry.index() < child_summaries.len() {
+                            let next_summary = &child_summaries[entry.index()];
                             if filter_node(next_summary) {
                                 break;
                             } else {
@@ -323,18 +336,18 @@ where
                             }
                         }
 
-                        child_trees.get(entry.index)
+                        child_trees.get(entry.index())
                     }
                     Node::Leaf { item_summaries, .. } => {
                         if !descend {
-                            let item_summary = &item_summaries[entry.index];
+                            let item_summary = &item_summaries[entry.index()];
                             entry.index += 1;
                             entry.position.add_summary(item_summary, self.cx);
                             self.position.add_summary(item_summary, self.cx);
                         }
 
                         loop {
-                            if let Some(next_item_summary) = item_summaries.get(entry.index) {
+                            if let Some(next_item_summary) = item_summaries.get(entry.index()) {
                                 if filter_node(next_item_summary) {
                                     return;
                                 } else {
@@ -352,11 +365,13 @@ where
 
             if let Some(subtree) = new_subtree {
                 descend = true;
-                self.stack.push(StackEntry {
-                    tree: subtree,
-                    index: 0,
-                    position: self.position.clone(),
-                });
+                self.stack
+                    .push(StackEntry {
+                        tree: subtree,
+                        index: 0,
+                        position: self.position.clone(),
+                    })
+                    .unwrap_oob();
             } else {
                 descend = false;
                 self.stack.pop();
@@ -374,13 +389,18 @@ where
             "Must call `seek`, `next` or `prev` before calling this method"
         );
     }
+
+    pub fn did_seek(&self) -> bool {
+        self.did_seek
+    }
 }
 
-impl<'a, T, D> Cursor<'a, T, D>
+impl<'a, 'b, T, D> Cursor<'a, 'b, T, D>
 where
     T: Item,
     D: Dimension<'a, T::Summary>,
 {
+    /// Returns whether we found the item you were seeking for.
     #[track_caller]
     pub fn seek<Target>(&mut self, pos: &Target, bias: Bias) -> bool
     where
@@ -390,6 +410,11 @@ where
         self.seek_internal(pos, bias, &mut ())
     }
 
+    /// Returns whether we found the item you were seeking for.
+    ///
+    /// # Panics
+    ///
+    /// If we did not seek before, use seek instead in that case.
     #[track_caller]
     pub fn seek_forward<Target>(&mut self, pos: &Target, bias: Bias) -> bool
     where
@@ -430,7 +455,7 @@ where
         summary.0
     }
 
-    /// Returns whether we found the item you were seeking for
+    /// Returns whether we found the item you were seeking for.
     #[track_caller]
     fn seek_internal(
         &mut self,
@@ -439,17 +464,19 @@ where
         aggregate: &mut dyn SeekAggregate<'a, T>,
     ) -> bool {
         assert!(
-            target.cmp(&self.position, self.cx) >= Ordering::Equal,
+            target.cmp(&self.position, self.cx).is_ge(),
             "cannot seek backward",
         );
 
         if !self.did_seek {
             self.did_seek = true;
-            self.stack.push(StackEntry {
-                tree: self.tree,
-                index: 0,
-                position: D::zero(self.cx),
-            });
+            self.stack
+                .push(StackEntry {
+                    tree: self.tree,
+                    index: 0,
+                    position: D::zero(self.cx),
+                })
+                .unwrap_oob();
         }
 
         let mut ascending = false;
@@ -465,9 +492,9 @@ where
                         entry.position = self.position.clone();
                     }
 
-                    for (child_tree, child_summary) in child_trees[entry.index..]
+                    for (child_tree, child_summary) in child_trees[entry.index()..]
                         .iter()
-                        .zip(&child_summaries[entry.index..])
+                        .zip(&child_summaries[entry.index()..])
                     {
                         let mut child_end = self.position.clone();
                         child_end.add_summary(child_summary, self.cx);
@@ -481,11 +508,13 @@ where
                             entry.index += 1;
                             entry.position = self.position.clone();
                         } else {
-                            self.stack.push(StackEntry {
-                                tree: child_tree,
-                                index: 0,
-                                position: self.position.clone(),
-                            });
+                            self.stack
+                                .push(StackEntry {
+                                    tree: child_tree,
+                                    index: 0,
+                                    position: self.position.clone(),
+                                })
+                                .unwrap_oob();
                             ascending = false;
                             continue 'outer;
                         }
@@ -498,9 +527,9 @@ where
                 } => {
                     aggregate.begin_leaf();
 
-                    for (item, item_summary) in items[entry.index..]
+                    for (item, item_summary) in items[entry.index()..]
                         .iter()
-                        .zip(&item_summaries[entry.index..])
+                        .zip(&item_summaries[entry.index()..])
                     {
                         let mut child_end = self.position.clone();
                         child_end.add_summary(item_summary, self.cx);
@@ -530,10 +559,10 @@ where
         debug_assert!(self.stack.is_empty() || self.stack.last().unwrap().tree.0.is_leaf());
 
         let mut end = self.position.clone();
-        if bias == Bias::Left {
-            if let Some(summary) = self.item_summary() {
-                end.add_summary(summary, self.cx);
-            }
+        if bias == Bias::Left
+            && let Some(summary) = self.item_summary()
+        {
+            end.add_summary(summary, self.cx);
         }
 
         target.cmp(&end, self.cx) == Ordering::Equal
@@ -556,30 +585,31 @@ impl<'a, T: Item> Iterator for Iter<'a, T> {
         let mut descend = false;
 
         if self.stack.is_empty() {
-            self.stack.push(StackEntry {
-                tree: self.tree,
-                index: 0,
-                position: (),
-            });
+            self.stack
+                .push(StackEntry {
+                    tree: self.tree,
+                    index: 0,
+                    position: (),
+                })
+                .unwrap_oob();
             descend = true;
         }
 
-        while !self.stack.is_empty() {
+        while let Some(entry) = self.stack.last_mut() {
             let new_subtree = {
-                let entry = self.stack.last_mut().unwrap();
                 match entry.tree.0.as_ref() {
                     Node::Internal { child_trees, .. } => {
                         if !descend {
                             entry.index += 1;
                         }
-                        child_trees.get(entry.index)
+                        child_trees.get(entry.index())
                     }
                     Node::Leaf { items, .. } => {
                         if !descend {
                             entry.index += 1;
                         }
 
-                        if let Some(next_item) = items.get(entry.index) {
+                        if let Some(next_item) = items.get(entry.index()) {
                             return Some(next_item);
                         } else {
                             None
@@ -590,11 +620,13 @@ impl<'a, T: Item> Iterator for Iter<'a, T> {
 
             if let Some(subtree) = new_subtree {
                 descend = true;
-                self.stack.push(StackEntry {
-                    tree: subtree,
-                    index: 0,
-                    position: (),
-                });
+                self.stack
+                    .push(StackEntry {
+                        tree: subtree,
+                        index: 0,
+                        position: (),
+                    })
+                    .unwrap_oob();
             } else {
                 descend = false;
                 self.stack.pop();
@@ -603,9 +635,23 @@ impl<'a, T: Item> Iterator for Iter<'a, T> {
 
         None
     }
+
+    fn last(mut self) -> Option<Self::Item> {
+        self.stack.clear();
+        self.tree.rightmost_leaf().last()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let lower_bound = match self.stack.last() {
+            Some(top) => top.tree.0.child_summaries().len() - top.index as usize,
+            None => self.tree.0.child_summaries().len(),
+        };
+
+        (lower_bound, None)
+    }
 }
 
-impl<'a, T: Item, D> Iterator for Cursor<'a, T, D>
+impl<'a, 'b, T: Item, D> Iterator for Cursor<'a, 'b, T, D>
 where
     D: Dimension<'a, T::Summary>,
 {
@@ -625,12 +671,12 @@ where
     }
 }
 
-pub struct FilterCursor<'a, F, T: Item, D> {
-    cursor: Cursor<'a, T, D>,
+pub struct FilterCursor<'a, 'b, F, T: Item, D> {
+    cursor: Cursor<'a, 'b, T, D>,
     filter_node: F,
 }
 
-impl<'a, F, T: Item, D> FilterCursor<'a, F, T, D>
+impl<'a, 'b, F, T: Item, D> FilterCursor<'a, 'b, F, T, D>
 where
     F: FnMut(&T::Summary) -> bool,
     T: Item,
@@ -638,7 +684,7 @@ where
 {
     pub fn new(
         tree: &'a SumTree<T>,
-        cx: &'a <T::Summary as Summary>::Context,
+        cx: <T::Summary as Summary>::Context<'b>,
         filter_node: F,
     ) -> Self {
         let cursor = tree.cursor::<D>(cx);
@@ -673,7 +719,7 @@ where
     }
 }
 
-impl<'a, F, T: Item, U> Iterator for FilterCursor<'a, F, T, U>
+impl<'a, 'b, F, T: Item, U> Iterator for FilterCursor<'a, 'b, F, T, U>
 where
     F: FnMut(&T::Summary) -> bool,
     U: Dimension<'a, T::Summary>,
@@ -696,25 +742,25 @@ where
 
 trait SeekAggregate<'a, T: Item> {
     fn begin_leaf(&mut self);
-    fn end_leaf(&mut self, cx: &<T::Summary as Summary>::Context);
+    fn end_leaf(&mut self, cx: <T::Summary as Summary>::Context<'_>);
     fn push_item(
         &mut self,
         item: &'a T,
         summary: &'a T::Summary,
-        cx: &<T::Summary as Summary>::Context,
+        cx: <T::Summary as Summary>::Context<'_>,
     );
     fn push_tree(
         &mut self,
         tree: &'a SumTree<T>,
         summary: &'a T::Summary,
-        cx: &<T::Summary as Summary>::Context,
+        cx: <T::Summary as Summary>::Context<'_>,
     );
 }
 
 struct SliceSeekAggregate<T: Item> {
     tree: SumTree<T>,
-    leaf_items: ArrayVec<T, { 2 * TREE_BASE }>,
-    leaf_item_summaries: ArrayVec<T::Summary, { 2 * TREE_BASE }>,
+    leaf_items: ArrayVec<T, { 2 * TREE_BASE }, u8>,
+    leaf_item_summaries: ArrayVec<T::Summary, { 2 * TREE_BASE }, u8>,
     leaf_summary: T::Summary,
 }
 
@@ -722,14 +768,20 @@ struct SummarySeekAggregate<D>(D);
 
 impl<T: Item> SeekAggregate<'_, T> for () {
     fn begin_leaf(&mut self) {}
-    fn end_leaf(&mut self, _: &<T::Summary as Summary>::Context) {}
-    fn push_item(&mut self, _: &T, _: &T::Summary, _: &<T::Summary as Summary>::Context) {}
-    fn push_tree(&mut self, _: &SumTree<T>, _: &T::Summary, _: &<T::Summary as Summary>::Context) {}
+    fn end_leaf(&mut self, _: <T::Summary as Summary>::Context<'_>) {}
+    fn push_item(&mut self, _: &T, _: &T::Summary, _: <T::Summary as Summary>::Context<'_>) {}
+    fn push_tree(
+        &mut self,
+        _: &SumTree<T>,
+        _: &T::Summary,
+        _: <T::Summary as Summary>::Context<'_>,
+    ) {
+    }
 }
 
 impl<T: Item> SeekAggregate<'_, T> for SliceSeekAggregate<T> {
     fn begin_leaf(&mut self) {}
-    fn end_leaf(&mut self, cx: &<T::Summary as Summary>::Context) {
+    fn end_leaf(&mut self, cx: <T::Summary as Summary>::Context<'_>) {
         self.tree.append(
             SumTree(Arc::new(Node::Leaf {
                 summary: mem::replace(&mut self.leaf_summary, <T::Summary as Summary>::zero(cx)),
@@ -739,16 +791,21 @@ impl<T: Item> SeekAggregate<'_, T> for SliceSeekAggregate<T> {
             cx,
         );
     }
-    fn push_item(&mut self, item: &T, summary: &T::Summary, cx: &<T::Summary as Summary>::Context) {
-        self.leaf_items.push(item.clone());
-        self.leaf_item_summaries.push(summary.clone());
+    fn push_item(
+        &mut self,
+        item: &T,
+        summary: &T::Summary,
+        cx: <T::Summary as Summary>::Context<'_>,
+    ) {
+        self.leaf_items.push(item.clone()).unwrap_oob();
+        self.leaf_item_summaries.push(summary.clone()).unwrap_oob();
         Summary::add_summary(&mut self.leaf_summary, summary, cx);
     }
     fn push_tree(
         &mut self,
         tree: &SumTree<T>,
         _: &T::Summary,
-        cx: &<T::Summary as Summary>::Context,
+        cx: <T::Summary as Summary>::Context<'_>,
     ) {
         self.tree.append(tree.clone(), cx);
     }
@@ -759,15 +816,20 @@ where
     D: Dimension<'a, T::Summary>,
 {
     fn begin_leaf(&mut self) {}
-    fn end_leaf(&mut self, _: &<T::Summary as Summary>::Context) {}
-    fn push_item(&mut self, _: &T, summary: &'a T::Summary, cx: &<T::Summary as Summary>::Context) {
+    fn end_leaf(&mut self, _: <T::Summary as Summary>::Context<'_>) {}
+    fn push_item(
+        &mut self,
+        _: &T,
+        summary: &'a T::Summary,
+        cx: <T::Summary as Summary>::Context<'_>,
+    ) {
         self.0.add_summary(summary, cx);
     }
     fn push_tree(
         &mut self,
         _: &SumTree<T>,
         summary: &'a T::Summary,
-        cx: &<T::Summary as Summary>::Context,
+        cx: <T::Summary as Summary>::Context<'_>,
     ) {
         self.0.add_summary(summary, cx);
     }
@@ -782,7 +844,7 @@ impl<D> End<D> {
 }
 
 impl<'a, S: Summary, D: Dimension<'a, S>> SeekTarget<'a, S, D> for End<D> {
-    fn cmp(&self, _: &D, _: &S::Context) -> Ordering {
+    fn cmp(&self, _: &D, _: S::Context<'_>) -> Ordering {
         Ordering::Greater
     }
 }

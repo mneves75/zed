@@ -4,7 +4,7 @@ use anyhow::Context;
 use cli::{CliRequest, CliResponse, IpcHandshake, ipc::IpcOneShotServer};
 use parking_lot::Mutex;
 use release_channel::app_identifier;
-use util::ResultExt;
+use util::{ResultExt, paths::parse_path_with_position};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_WRITE, GetLastError, HANDLE},
@@ -25,7 +25,8 @@ use windows::{
 
 use crate::{Args, OpenListener, RawOpenRequest};
 
-pub fn is_first_instance() -> bool {
+#[inline]
+fn is_first_instance() -> bool {
     unsafe {
         CreateMutexW(
             None,
@@ -37,17 +38,21 @@ pub fn is_first_instance() -> bool {
     unsafe { GetLastError() != ERROR_ALREADY_EXISTS }
 }
 
-pub fn handle_single_instance(opener: OpenListener, args: &Args, is_first_instance: bool) -> bool {
+pub fn handle_single_instance(opener: OpenListener, args: &Args) -> bool {
+    let is_first_instance = is_first_instance();
     if is_first_instance {
         // We are the first instance, listen for messages sent from other instances
-        std::thread::spawn(move || {
-            with_pipe(|url| {
-                opener.open(RawOpenRequest {
-                    urls: vec![url],
-                    ..Default::default()
+        std::thread::Builder::new()
+            .name("EnsureSingleton".to_owned())
+            .spawn(move || {
+                with_pipe(&|url| {
+                    opener.open(RawOpenRequest {
+                        urls: vec![url],
+                        ..Default::default()
+                    })
                 })
             })
-        });
+            .unwrap();
     } else if !args.foreground {
         // We are not the first instance, send args to the first instance
         send_args_to_instance(args).log_err();
@@ -56,7 +61,7 @@ pub fn handle_single_instance(opener: OpenListener, args: &Args, is_first_instan
     is_first_instance
 }
 
-fn with_pipe(f: impl Fn(String)) {
+fn with_pipe(f: &dyn Fn(String)) {
     let pipe = unsafe {
         CreateNamedPipeW(
             &HSTRING::from(format!("\\\\.\\pipe\\{}-Named-Pipe", app_identifier())),
@@ -99,7 +104,28 @@ fn retrieve_message_from_pipe_inner(pipe: HANDLE) -> anyhow::Result<String> {
         ReadFile(pipe, Some(&mut buffer), None, None)?;
     }
     let message = std::ffi::CStr::from_bytes_until_nul(&buffer)?;
-    Ok(message.to_string_lossy().to_string())
+    Ok(message.to_string_lossy().into_owned())
+}
+
+fn split_paths_and_urls(paths_or_urls: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut paths = vec![];
+    let mut urls = vec![];
+    for path in paths_or_urls {
+        if path.starts_with("zed://")
+            || path.starts_with("http://")
+            || path.starts_with("https://")
+            || path.starts_with("file://")
+            || path.starts_with("ssh://")
+        {
+            urls.push(path.clone());
+        } else {
+            match parse_path_with_position(path) {
+                Ok(path) => paths.push(path),
+                Err(error) => log::error!("error parsing path argument: {}", error),
+            }
+        }
+    }
+    (paths, urls)
 }
 
 // This part of code is mostly from crates/cli/src/main.rs
@@ -114,34 +140,15 @@ fn send_args_to_instance(args: &Args) -> anyhow::Result<()> {
     let url = format!("zed-cli://{server_name}");
 
     let request = {
-        let mut paths = vec![];
-        let mut urls = vec![];
+        let (paths, urls) = split_paths_and_urls(&args.paths_or_urls);
         let mut diff_paths = vec![];
-        for path in args.paths_or_urls.iter() {
-            match std::fs::canonicalize(&path) {
-                Ok(path) => paths.push(path.to_string_lossy().to_string()),
-                Err(error) => {
-                    if path.starts_with("zed://")
-                        || path.starts_with("http://")
-                        || path.starts_with("https://")
-                        || path.starts_with("file://")
-                        || path.starts_with("ssh://")
-                    {
-                        urls.push(path.clone());
-                    } else {
-                        log::error!("error parsing path argument: {}", error);
-                    }
-                }
-            }
-        }
-
         for path in args.diff.chunks(2) {
             let old = std::fs::canonicalize(&path[0]).log_err();
             let new = std::fs::canonicalize(&path[1]).log_err();
             if let Some((old, new)) = old.zip(new) {
                 diff_paths.push([
-                    old.to_string_lossy().to_string(),
-                    new.to_string_lossy().to_string(),
+                    old.to_string_lossy().into_owned(),
+                    new.to_string_lossy().into_owned(),
                 ]);
             }
         }
@@ -150,36 +157,48 @@ fn send_args_to_instance(args: &Args) -> anyhow::Result<()> {
             paths,
             urls,
             diff_paths,
+            diff_all: false,
             wait: false,
-            open_new_workspace: None,
+            wsl: args.wsl.clone(),
+            open_behavior: Default::default(),
             env: None,
             user_data_dir: args.user_data_dir.clone(),
+            dev_container: args.dev_container,
+            cwd: std::env::current_dir().ok(),
         }
     };
 
     let exit_status = Arc::new(Mutex::new(None));
-    let sender: JoinHandle<anyhow::Result<()>> = std::thread::spawn({
-        let exit_status = exit_status.clone();
-        move || {
-            let (_, handshake) = server.accept().context("Handshake after Zed spawn")?;
-            let (tx, rx) = (handshake.requests, handshake.responses);
+    let sender: JoinHandle<anyhow::Result<()>> = std::thread::Builder::new()
+        .name("CliReceiver".to_owned())
+        .spawn({
+            let exit_status = exit_status.clone();
+            move || {
+                let (_, handshake) = server.accept().context("Handshake after Zed spawn")?;
+                let (tx, rx) = (handshake.requests, handshake.responses);
 
-            tx.send(request)?;
+                tx.send(request)?;
 
-            while let Ok(response) = rx.recv() {
-                match response {
-                    CliResponse::Ping => {}
-                    CliResponse::Stdout { message } => log::info!("{message}"),
-                    CliResponse::Stderr { message } => log::error!("{message}"),
-                    CliResponse::Exit { status } => {
-                        exit_status.lock().replace(status);
-                        return Ok(());
+                while let Ok(response) = rx.recv() {
+                    match response {
+                        CliResponse::Ping => {}
+                        CliResponse::Stdout { message } => log::info!("{message}"),
+                        CliResponse::Stderr { message } => log::error!("{message}"),
+                        CliResponse::Exit { status } => {
+                            exit_status.lock().replace(status);
+                            return Ok(());
+                        }
+                        CliResponse::PromptOpenBehavior => {
+                            tx.send(CliRequest::SetOpenBehavior {
+                                behavior: cli::CliBehaviorSetting::ExistingWindow,
+                            })?;
+                        }
                     }
                 }
+                Ok(())
             }
-            Ok(())
-        }
-    });
+        })
+        .unwrap();
 
     write_message_to_instance_pipe(url.as_bytes())?;
     sender.join().unwrap()?;
@@ -204,4 +223,21 @@ fn write_message_to_instance_pipe(message: &[u8]) -> anyhow::Result<()> {
         CloseHandle(pipe)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_paths_and_urls;
+
+    #[test]
+    fn test_split_paths_and_urls() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let canonical = std::fs::canonicalize(file).unwrap();
+        let url = "zed://file/C:/project/main.rs:3";
+
+        let (paths, urls) = split_paths_and_urls(&[format!("{file}:2:5"), url.to_string()]);
+
+        assert_eq!(paths, [format!("{}:2:5", canonical.display())]);
+        assert_eq!(urls, [url]);
+    }
 }

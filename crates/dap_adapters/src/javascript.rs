@@ -6,7 +6,7 @@ use gpui::AsyncApp;
 use serde_json::Value;
 use std::{path::PathBuf, sync::OnceLock};
 use task::DebugRequest;
-use util::{ResultExt, maybe};
+use util::{ResultExt, maybe, shell::ShellKind};
 
 use crate::*;
 
@@ -19,6 +19,8 @@ impl JsDebugAdapter {
     const ADAPTER_NAME: &'static str = "JavaScript";
     const ADAPTER_NPM_NAME: &'static str = "vscode-js-debug";
     const ADAPTER_PATH: &'static str = "js-debug/src/dapDebugServer.js";
+    const DWARF_DEBUGGING_PACKAGE_NAME: &'static str = "@vscode/dwarf-debugging";
+    const DWARF_DEBUGGING_PACKAGE_VERSION: &'static str = "0.0.2";
 
     async fn fetch_latest_adapter_version(
         &self,
@@ -46,18 +48,57 @@ impl JsDebugAdapter {
         })
     }
 
+    async fn installed_version_directory(&self) -> Result<PathBuf> {
+        let adapter_path = paths::debug_adapters_dir().join(self.name().as_ref());
+
+        let file_name_prefix = format!("{}_", self.name());
+
+        util::fs::find_file_name_in_dir(adapter_path.as_path(), |file_name| {
+            file_name.starts_with(&file_name_prefix)
+        })
+        .await
+        .context("Couldn't find JavaScript dap directory")
+    }
+
+    async fn install_dwarf_debugging(&self, delegate: &Arc<dyn DapDelegate>) -> Result<()> {
+        let js_debug_directory = self.installed_version_directory().await?.join("js-debug");
+        let node_runtime = delegate.node_runtime();
+        let installed_version = node_runtime
+            .npm_package_installed_version(&js_debug_directory, Self::DWARF_DEBUGGING_PACKAGE_NAME)
+            .await?
+            .map(|version| version.to_string());
+        if installed_version.as_deref() == Some(Self::DWARF_DEBUGGING_PACKAGE_VERSION) {
+            return Ok(());
+        }
+
+        delegate.output_to_console(format!(
+            "Installing {} for WebAssembly debugging...",
+            Self::DWARF_DEBUGGING_PACKAGE_NAME
+        ));
+        node_runtime
+            .npm_install_packages(
+                &js_debug_directory,
+                &[(
+                    Self::DWARF_DEBUGGING_PACKAGE_NAME,
+                    Self::DWARF_DEBUGGING_PACKAGE_VERSION,
+                )],
+            )
+            .await
+    }
+
     async fn get_installed_binary(
         &self,
         delegate: &Arc<dyn DapDelegate>,
         task_definition: &DebugTaskDefinition,
         user_installed_path: Option<PathBuf>,
         user_args: Option<Vec<String>>,
+        user_env: Option<HashMap<String, String>>,
         _: &mut AsyncApp,
     ) -> Result<DebugAdapterBinary> {
         let tcp_connection = task_definition.tcp_connection.clone().unwrap_or_default();
         let (host, port, timeout) = crate::configure_tcp_connection(tcp_connection).await?;
 
-        let mut envs = HashMap::default();
+        let mut envs = user_env.unwrap_or_default();
 
         let mut configuration = task_definition.config.clone();
         if let Some(configuration) = configuration.as_object_mut() {
@@ -66,7 +107,7 @@ impl JsDebugAdapter {
                     .get("type")
                     .filter(|value| value == &"node-terminal")?;
                 let command = configuration.get("command")?.as_str()?.to_owned();
-                let mut args = shlex::split(&command)?.into_iter();
+                let mut args = ShellKind::Posix.split(&command)?.into_iter();
                 let program = args.next()?;
                 configuration.insert("runtimeExecutable".to_owned(), program.into());
                 configuration.insert(
@@ -99,10 +140,10 @@ impl JsDebugAdapter {
                 }
             }
 
-            if let Some(env) = configuration.get("env").cloned() {
-                if let Ok(env) = serde_json::from_value(env) {
-                    envs = env;
-                }
+            if let Some(env) = configuration.get("env").cloned()
+                && let Ok(env) = serde_json::from_value::<HashMap<String, String>>(env)
+            {
+                envs.extend(env);
             }
 
             configuration
@@ -120,29 +161,29 @@ impl JsDebugAdapter {
             configuration
                 .entry("sourceMapRenames")
                 .or_insert(true.into());
+
+            // Set up remote browser debugging
+            if delegate.is_headless() {
+                configuration
+                    .entry("browserLaunchLocation")
+                    .or_insert("ui".into());
+            }
         }
 
         let adapter_path = if let Some(user_installed_path) = user_installed_path {
             user_installed_path
         } else {
-            let adapter_path = paths::debug_adapters_dir().join(self.name().as_ref());
-
-            let file_name_prefix = format!("{}_", self.name());
-
-            util::fs::find_file_name_in_dir(adapter_path.as_path(), |file_name| {
-                file_name.starts_with(&file_name_prefix)
-            })
-            .await
-            .context("Couldn't find JavaScript dap directory")?
-            .join(Self::ADAPTER_PATH)
+            self.installed_version_directory()
+                .await?
+                .join(Self::ADAPTER_PATH)
         };
 
         let arguments = if let Some(mut args) = user_args {
-            args.insert(0, adapter_path.to_string_lossy().to_string());
+            args.insert(0, adapter_path.to_string_lossy().into_owned());
             args
         } else {
             vec![
-                adapter_path.to_string_lossy().to_string(),
+                adapter_path.to_string_lossy().into_owned(),
                 port.to_string(),
                 host.to_string(),
             ]
@@ -164,6 +205,7 @@ impl JsDebugAdapter {
                 host,
                 port,
                 timeout,
+                stdio_proxy: None,
             }),
             request_args: StartDebuggingRequestArguments {
                 configuration,
@@ -497,6 +539,7 @@ impl DebugAdapter for JsDebugAdapter {
         config: &DebugTaskDefinition,
         user_installed_path: Option<PathBuf>,
         user_args: Option<Vec<String>>,
+        user_env: Option<HashMap<String, String>>,
         cx: &mut AsyncApp,
     ) -> Result<DebugAdapterBinary> {
         if self.checked.set(()).is_ok() {
@@ -512,10 +555,32 @@ impl DebugAdapter for JsDebugAdapter {
             } else {
                 delegate.output_to_console(format!("{} debug adapter is up to date", self.name()));
             }
+
+            // Don't install the DWARF debugging if the user has specified their own debugger path
+            // we don't want to mess up their install.
+            if user_installed_path.is_none()
+                && let Err(error) = self.install_dwarf_debugging(delegate).await
+            {
+                delegate.output_to_console(format!(
+                    "Failed to install {}: {error:#}",
+                    Self::DWARF_DEBUGGING_PACKAGE_NAME
+                ));
+                log::error!(
+                    "failed to install {}: {error:#}",
+                    Self::DWARF_DEBUGGING_PACKAGE_NAME
+                );
+            }
         }
 
-        self.get_installed_binary(delegate, &config, user_installed_path, user_args, cx)
-            .await
+        self.get_installed_binary(
+            delegate,
+            config,
+            user_installed_path,
+            user_args,
+            user_env,
+            cx,
+        )
+        .await
     }
 
     fn label_for_child_session(&self, args: &StartDebuggingRequestArguments) -> Option<String> {
@@ -533,6 +598,14 @@ impl DebugAdapter for JsDebugAdapter {
 
     fn prefer_thread_name(&self) -> bool {
         true
+    }
+
+    fn keep_session_on_last_child_exit(&self, config: &Value) -> bool {
+        // Navigation can replace every browser target without ending the parent session.
+        matches!(
+            config.get("type").and_then(Value::as_str),
+            Some("pwa-chrome" | "pwa-msedge")
+        )
     }
 }
 

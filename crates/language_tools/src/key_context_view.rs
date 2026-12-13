@@ -1,25 +1,18 @@
 use gpui::{
     Action, App, AppContext as _, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyBindingContextPredicate, KeyContext, Keystroke, MouseButton, Render, Subscription, actions,
+    KeyBindingContextPredicate, KeyContext, Keystroke, MouseButton, Render, ScrollHandle,
+    Subscription, Task,
 };
 use itertools::Itertools;
 use serde_json::json;
-use settings::get_key_equivalents;
-use ui::{Button, ButtonStyle};
+use ui::{Button, ButtonStyle, ScrollAxes, Scrollbars, WithScrollbar};
 use ui::{
     ButtonCommon, Clickable, Context, FluentBuilder, InteractiveElement, Label, LabelCommon,
     LabelSize, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
     h_flex, px, v_flex,
 };
 use workspace::{Item, SplitDirection, Workspace};
-
-actions!(
-    dev,
-    [
-        /// Opens the key context view for debugging keybindings.
-        OpenKeyContextView
-    ]
-);
+use zed_actions::dev::OpenKeyContextView;
 
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
@@ -42,6 +35,7 @@ struct KeyContextView {
     last_possibilities: Vec<(SharedString, SharedString, Option<bool>)>,
     context_stack: Vec<KeyContext>,
     focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
     _subscriptions: [Subscription; 2],
 }
 
@@ -53,9 +47,14 @@ impl KeyContextView {
             let mut possibilities = cx.all_bindings_for_input(&pending);
             possibilities.reverse();
             this.last_keystrokes = Some(
-                json!(pending.iter().map(|p| p.unparse()).join(" "))
-                    .to_string()
-                    .into(),
+                json!(
+                    pending
+                        .iter()
+                        .map(|p| p.unparse(cx.platform_info().os))
+                        .join(" ")
+                )
+                .to_string()
+                .into(),
             );
             this.context_stack = e.context_stack.clone();
             this.last_possibilities = possibilities
@@ -71,12 +70,10 @@ impl KeyContextView {
                         } else {
                             None
                         }
+                    } else if this.action_matches(&e.action, binding.action()) {
+                        Some(true)
                     } else {
-                        if this.action_matches(&e.action, binding.action()) {
-                            Some(true)
-                        } else {
-                            Some(false)
-                        }
+                        Some(false)
                     };
                     let predicate = if let Some(predicate) = binding.predicate() {
                         format!("{}", predicate)
@@ -98,9 +95,7 @@ impl KeyContextView {
             cx.notify();
         });
         let sub2 = cx.observe_pending_input(window, |this, window, cx| {
-            this.pending_keystrokes = window
-                .pending_input_keystrokes()
-                .map(|k| k.iter().cloned().collect());
+            this.pending_keystrokes = window.pending_input_keystrokes().map(|k| k.to_vec());
             if this.pending_keystrokes.is_some() {
                 this.last_keystrokes.take();
             }
@@ -108,6 +103,7 @@ impl KeyContextView {
         });
 
         Self {
+            scroll_handle: ScrollHandle::new(),
             context_stack: Vec::new(),
             pending_keystrokes: None,
             last_keystrokes: None,
@@ -147,7 +143,7 @@ impl KeyContextView {
 impl Item for KeyContextView {
     type Event = ();
 
-    fn to_item_events(_: &Self::Event, _: impl FnMut(workspace::item::ItemEvent)) {}
+    fn to_item_events(_: &Self::Event, _: &mut dyn FnMut(workspace::item::ItemEvent)) {}
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
         "Keyboard Context".into()
@@ -157,23 +153,28 @@ impl Item for KeyContextView {
         None
     }
 
+    fn can_split(&self) -> bool {
+        true
+    }
+
     fn clone_on_split(
         &self,
         _workspace_id: Option<workspace::WorkspaceId>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<Entity<Self>>
+    ) -> Task<Option<Entity<Self>>>
     where
         Self: Sized,
     {
-        Some(cx.new(|cx| KeyContextView::new(window, cx)))
+        Task::ready(Some(cx.new(|cx| KeyContextView::new(window, cx))))
     }
 }
 
 impl Render for KeyContextView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl ui::IntoElement {
         use itertools::Itertools;
-        let key_equivalents = get_key_equivalents(cx.keyboard_layout().id());
+
+        let key_equivalents = cx.keyboard_mapper().get_key_equivalents().cloned();
         v_flex()
             .id("key-context-view")
             .overflow_scroll()
@@ -211,11 +212,10 @@ impl Render for KeyContextView {
                             .on_click(|_, _, cx| cx.open_url("https://zed.dev/docs/key-bindings")),
                     )
                     .child(
-                        Button::new("view_default_keymap", "View default keymap")
+                        Button::new("view_default_keymap", "View Default Keymap")
                             .style(ButtonStyle::Filled)
                             .key_binding(ui::KeyBinding::for_action(
                                 &zed_actions::OpenDefaultKeymap,
-                                window,
                                 cx
                             ))
                             .on_click(|_, window, cx| {
@@ -223,11 +223,11 @@ impl Render for KeyContextView {
                             }),
                     )
                     .child(
-                        Button::new("edit_your_keymap", "Edit your keymap")
+                        Button::new("edit_your_keymap", "Edit Keymap File")
                             .style(ButtonStyle::Filled)
-                            .key_binding(ui::KeyBinding::for_action(&zed_actions::OpenKeymap, window, cx))
+                            .key_binding(ui::KeyBinding::for_action(&zed_actions::OpenKeymapFile, cx))
                             .on_click(|_, window, cx| {
-                                window.dispatch_action(zed_actions::OpenKeymap.boxed_clone(), cx);
+                                window.dispatch_action(zed_actions::OpenKeymapFile.boxed_clone(), cx);
                             }),
                     ),
             )
@@ -257,29 +257,48 @@ impl Render for KeyContextView {
                 el.child(
                     Label::new(format!(
                         "Waiting for more input: {}",
-                        keystrokes.iter().map(|k| k.unparse()).join(" ")
+                        keystrokes.iter().map(|k| k.unparse(cx.platform_info().os)).join(" ")
                     ))
                     .ml(px(12.)),
                 )
             })
             .when_some(self.last_keystrokes.as_ref(), |el, keystrokes| {
                 el.child(Label::new(format!("Typed: {}", keystrokes)).ml_4())
-                    .children(
-                        self.last_possibilities
-                            .iter()
-                            .map(|(name, predicate, state)| {
-                                let (text, color) = match state {
-                                    Some(true) => ("(match)", ui::Color::Success),
-                                    Some(false) => ("(low precedence)", ui::Color::Hint),
-                                    None => ("(no match)", ui::Color::Error),
-                                };
-                                h_flex()
-                                    .gap_2()
-                                    .ml_8()
-                                    .child(div().min_w(px(200.)).child(Label::new(name.clone())))
-                                    .child(Label::new(predicate.clone()))
-                                    .child(Label::new(text).color(color))
-                            }),
+                    .child(
+                        div()
+                            .w_full()
+                            .pr_4()
+                            .child(
+                                v_flex()
+                                    .id("key-context-possibilities")
+                                    .track_scroll(&self.scroll_handle)
+                                    .pb_4()
+                                    .pl_8()
+                                    .overflow_x_scroll()
+                                    .items_start()
+                                    .children(
+                                                self.last_possibilities
+                                                    .iter()
+                                                    .map(|(name, predicate, state)| {
+                                                        let (text, color) = match state {
+                                                            Some(true) => ("(match)", ui::Color::Success),
+                                                            Some(false) => ("(low precedence)", ui::Color::Hint),
+                                                            None => ("(no match)", ui::Color::Error),
+                                                        };
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .child(div().min_w(px(200.)).flex_shrink_0().child(Label::new(name.clone()).single_line()))
+                                                            .child(Label::new(predicate.clone()).single_line().flex_shrink_0())
+                                                            .child(Label::new(text).color(color).single_line().flex_shrink_0())
+                                    }),
+                                )
+                            )
+                            .custom_scrollbars(
+                                Scrollbars::new(ScrollAxes::Horizontal)
+                                    .tracked_scroll_handle(&self.scroll_handle),
+                                window,
+                                cx,
+                            )
                     )
             })
             .when_some(key_equivalents, |el, key_equivalents| {

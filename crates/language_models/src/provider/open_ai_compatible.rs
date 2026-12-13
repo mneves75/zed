@@ -1,179 +1,231 @@
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::Result;
 use credentials_provider::CredentialsProvider;
-
-use convert_case::{Case, Casing};
 use futures::{FutureExt, StreamExt, future::BoxFuture};
-use gpui::{AnyView, App, AsyncApp, Context, Entity, Subscription, Task, Window};
-use http_client::HttpClient;
+use gpui::{App, AppContext, AsyncApp, Entity, Task};
+use http_client::{CustomHeaders, HttpClient};
+use language_model::chat_completion::ChatCompletionEventMapper;
 use language_model::{
-    AuthenticateError, LanguageModel, LanguageModelCompletionError, LanguageModelCompletionEvent,
-    LanguageModelId, LanguageModelName, LanguageModelProvider, LanguageModelProviderId,
-    LanguageModelProviderName, LanguageModelProviderState, LanguageModelRequest,
-    LanguageModelToolChoice, RateLimiter,
+    AuthenticateError, IconOrSvg, LanguageModel, LanguageModelClient, LanguageModelCompletionError,
+    LanguageModelCompletionStream, LanguageModelEffortLevel, LanguageModelId, LanguageModelName,
+    LanguageModelProvider, LanguageModelProviderId, LanguageModelProviderName,
+    LanguageModelProviderState, LanguageModelRequest, LanguageModelToolChoiceSupport,
+    ModelRateLimiters, PromptCompactionStrategy, ProviderSettingsView, RateLimiter,
+    SubPageProviderSettings, unavailable_error,
 };
-use menu;
-use open_ai::{ResponseStreamEvent, stream_completion};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use settings::{Settings, SettingsStore};
+use open_ai::{
+    ResponseStreamEvent,
+    responses::{Request as ResponseRequest, StreamEvent as ResponsesStreamEvent, stream_response},
+    stream_completion,
+};
+use settings::Settings;
 use std::sync::Arc;
+use ui::IconName;
 
-use ui::{ElevationIndex, Tooltip, prelude::*};
-use ui_input::SingleLineInput;
-use util::ResultExt;
+use crate::provider::api_compatible::{
+    ApiCompatibleProviderConfigurationView, ApiCompatibleProviderSettings,
+    ApiCompatibleProviderState,
+};
+use crate::provider::open_ai::{OpenAiResponseEventMapper, into_open_ai, into_open_ai_response};
+pub use settings::OpenAiCompatibleAvailableModel as AvailableModel;
+pub use settings::OpenAiCompatibleModelCapabilities as ModelCapabilities;
 
-use crate::AllLanguageModelSettings;
-use crate::provider::open_ai::{OpenAiEventMapper, into_open_ai};
+const API_KEY_PLACEHOLDER: &str = "000000000000000000000000000000000000000000000000000";
 
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct OpenAiCompatibleSettings {
     pub api_url: String,
     pub available_models: Vec<AvailableModel>,
+    pub custom_headers: CustomHeaders,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct AvailableModel {
-    pub name: String,
-    pub display_name: Option<String>,
-    pub max_tokens: u64,
-    pub max_output_tokens: Option<u64>,
-    pub max_completion_tokens: Option<u64>,
+impl ApiCompatibleProviderSettings for OpenAiCompatibleSettings {
+    fn api_url(&self) -> &str {
+        &self.api_url
+    }
 }
+
+pub type State = ApiCompatibleProviderState<OpenAiCompatibleSettings>;
 
 pub struct OpenAiCompatibleLanguageModelProvider {
     id: LanguageModelProviderId,
     name: LanguageModelProviderName,
     http_client: Arc<dyn HttpClient>,
-    state: gpui::Entity<State>,
-}
-
-pub struct State {
-    id: Arc<str>,
-    env_var_name: Arc<str>,
-    api_key: Option<String>,
-    api_key_from_env: bool,
-    settings: OpenAiCompatibleSettings,
-    _subscription: Subscription,
-}
-
-impl State {
-    fn is_authenticated(&self) -> bool {
-        self.api_key.is_some()
-    }
-
-    fn reset_api_key(&self, cx: &mut Context<Self>) -> Task<Result<()>> {
-        let credentials_provider = <dyn CredentialsProvider>::global(cx);
-        let api_url = self.settings.api_url.clone();
-        cx.spawn(async move |this, cx| {
-            credentials_provider
-                .delete_credentials(&api_url, &cx)
-                .await
-                .log_err();
-            this.update(cx, |this, cx| {
-                this.api_key = None;
-                this.api_key_from_env = false;
-                cx.notify();
-            })
-        })
-    }
-
-    fn set_api_key(&mut self, api_key: String, cx: &mut Context<Self>) -> Task<Result<()>> {
-        let credentials_provider = <dyn CredentialsProvider>::global(cx);
-        let api_url = self.settings.api_url.clone();
-        cx.spawn(async move |this, cx| {
-            credentials_provider
-                .write_credentials(&api_url, "Bearer", api_key.as_bytes(), &cx)
-                .await
-                .log_err();
-            this.update(cx, |this, cx| {
-                this.api_key = Some(api_key);
-                cx.notify();
-            })
-        })
-    }
-
-    fn authenticate(&self, cx: &mut Context<Self>) -> Task<Result<(), AuthenticateError>> {
-        if self.is_authenticated() {
-            return Task::ready(Ok(()));
-        }
-
-        let credentials_provider = <dyn CredentialsProvider>::global(cx);
-        let env_var_name = self.env_var_name.clone();
-        let api_url = self.settings.api_url.clone();
-        cx.spawn(async move |this, cx| {
-            let (api_key, from_env) = if let Ok(api_key) = std::env::var(env_var_name.as_ref()) {
-                (api_key, true)
-            } else {
-                let (_, api_key) = credentials_provider
-                    .read_credentials(&api_url, &cx)
-                    .await?
-                    .ok_or(AuthenticateError::CredentialsNotFound)?;
-                (
-                    String::from_utf8(api_key).context("invalid {PROVIDER_NAME} API key")?,
-                    false,
-                )
-            };
-            this.update(cx, |this, cx| {
-                this.api_key = Some(api_key);
-                this.api_key_from_env = from_env;
-                cx.notify();
-            })?;
-
-            Ok(())
-        })
-    }
+    state: Entity<State>,
+    request_limiters: ModelRateLimiters,
 }
 
 impl OpenAiCompatibleLanguageModelProvider {
-    pub fn new(id: Arc<str>, http_client: Arc<dyn HttpClient>, cx: &mut App) -> Self {
-        fn resolve_settings<'a>(id: &'a str, cx: &'a App) -> Option<&'a OpenAiCompatibleSettings> {
-            AllLanguageModelSettings::get_global(cx)
-                .openai_compatible
-                .get(id)
-        }
-
-        let state = cx.new(|cx| State {
-            id: id.clone(),
-            env_var_name: format!("{}_API_KEY", id).to_case(Case::Constant).into(),
-            settings: resolve_settings(&id, cx).cloned().unwrap_or_default(),
-            api_key: None,
-            api_key_from_env: false,
-            _subscription: cx.observe_global::<SettingsStore>(|this: &mut State, cx| {
-                let Some(settings) = resolve_settings(&this.id, cx) else {
-                    return;
-                };
-                if &this.settings != settings {
-                    this.settings = settings.clone();
-                    cx.notify();
-                }
-            }),
-        });
+    pub fn new(
+        id: Arc<str>,
+        http_client: Arc<dyn HttpClient>,
+        credentials_provider: Arc<dyn CredentialsProvider>,
+        cx: &mut App,
+    ) -> Self {
+        let state = State::new(
+            id.clone(),
+            credentials_provider,
+            |id, cx| {
+                crate::AllLanguageModelSettings::get_global(cx)
+                    .openai_compatible
+                    .get(id)
+            },
+            cx,
+        );
 
         Self {
             id: id.clone().into(),
             name: id.into(),
             http_client,
             state,
+            request_limiters: ModelRateLimiters::default(),
         }
     }
 
-    fn create_language_model(&self, model: AvailableModel) -> Arc<dyn LanguageModel> {
-        Arc::new(OpenAiCompatibleLanguageModel {
-            id: LanguageModelId::from(model.name.clone()),
-            provider_id: self.id.clone(),
-            provider_name: self.name.clone(),
-            model,
-            state: self.state.clone(),
-            http_client: self.http_client.clone(),
-            request_limiter: RateLimiter::new(4),
-        })
+    /// Every model this provider offers, in settings order.
+    fn available_models<'a>(&self, cx: &'a App) -> &'a [AvailableModel] {
+        &self.state.read(cx).settings.available_models
+    }
+
+    fn language_model(&self, model: &AvailableModel) -> LanguageModel {
+        LanguageModel {
+            supports_tools: model.capabilities.tools,
+            supports_images: model.capabilities.images,
+            tool_choice_support: LanguageModelToolChoiceSupport {
+                auto: model.capabilities.tools,
+                any: model.capabilities.tools,
+                none: true,
+            },
+            prompt_compaction_strategy: PromptCompactionStrategy::RebuildPrompt,
+            supports_streaming_tools: true,
+            supports_thinking: default_thinking_reasoning_effort(model).is_some(),
+            supported_effort_levels: supported_thinking_effort_levels(model).into(),
+            supports_split_token_display: true,
+            max_output_tokens: model.max_output_tokens,
+            ..LanguageModel::new(
+                LanguageModelId::from(model.name.clone()),
+                LanguageModelName::from(
+                    model
+                        .display_name
+                        .clone()
+                        .unwrap_or_else(|| model.name.clone()),
+                ),
+                self.id.clone(),
+                self.name.clone(),
+                format!("openai/{}", model.name),
+                model.max_tokens,
+            )
+        }
+    }
+
+    /// The current configuration of `model`, if this provider still offers it.
+    fn config(
+        &self,
+        model: &LanguageModel,
+        cx: &App,
+    ) -> Result<AvailableModel, LanguageModelCompletionError> {
+        self.available_models(cx)
+            .iter()
+            .find(|available| available.name == model.id.0.as_ref())
+            .cloned()
+            .ok_or_else(|| unavailable_error(model))
+    }
+
+    fn stream_chat_completion(
+        &self,
+        request_limiter: &RateLimiter,
+        request: open_ai::Request,
+        cx: &AsyncApp,
+    ) -> BoxFuture<
+        'static,
+        Result<
+            futures::stream::BoxStream<
+                'static,
+                Result<ResponseStreamEvent, LanguageModelCompletionError>,
+            >,
+            LanguageModelCompletionError,
+        >,
+    > {
+        let http_client = self.http_client.clone();
+
+        let (api_key, api_url, extra_headers) = self.state.read_with(cx, |state, _cx| {
+            let api_url = &state.settings.api_url;
+            (
+                state.api_key_state.key(api_url),
+                state.settings.api_url.clone(),
+                state.settings.custom_headers.clone(),
+            )
+        });
+
+        let provider = self.name.clone();
+        let future = request_limiter.stream(async move {
+            let Some(api_key) = api_key else {
+                return Err(LanguageModelCompletionError::NoApiKey { provider });
+            };
+            let request = stream_completion(
+                http_client.as_ref(),
+                provider.0.as_str(),
+                &api_url,
+                &api_key,
+                request,
+                &extra_headers,
+            );
+            let response = request.await?;
+            Ok(response)
+        });
+
+        async move { Ok(future.await?.boxed()) }.boxed()
+    }
+
+    fn stream_response(
+        &self,
+        request_limiter: &RateLimiter,
+        request: ResponseRequest,
+        cx: &AsyncApp,
+    ) -> BoxFuture<
+        'static,
+        Result<
+            futures::stream::BoxStream<
+                'static,
+                Result<ResponsesStreamEvent, open_ai::RequestError>,
+            >,
+        >,
+    > {
+        let http_client = self.http_client.clone();
+
+        let (api_key, api_url, extra_headers) = self.state.read_with(cx, |state, _cx| {
+            let api_url = &state.settings.api_url;
+            (
+                state.api_key_state.key(api_url),
+                state.settings.api_url.clone(),
+                state.settings.custom_headers.clone(),
+            )
+        });
+
+        let provider = self.name.clone();
+        let future = request_limiter.stream(async move {
+            let Some(api_key) = api_key else {
+                return Err(LanguageModelCompletionError::NoApiKey { provider });
+            };
+            let request = stream_response(
+                http_client.as_ref(),
+                provider.0.as_str(),
+                &api_url,
+                &api_key,
+                request,
+                &extra_headers,
+            );
+            let response = request.await?;
+            Ok(response)
+        });
+
+        async move { Ok(future.await?.boxed()) }.boxed()
     }
 }
 
 impl LanguageModelProviderState for OpenAiCompatibleLanguageModelProvider {
     type ObservableEntity = State;
 
-    fn observable_entity(&self) -> Option<gpui::Entity<Self::ObservableEntity>> {
+    fn observable_entity(&self) -> Option<Entity<Self::ObservableEntity>> {
         Some(self.state.clone())
     }
 }
@@ -187,30 +239,24 @@ impl LanguageModelProvider for OpenAiCompatibleLanguageModelProvider {
         self.name.clone()
     }
 
-    fn icon(&self) -> IconName {
-        IconName::AiOpenAiCompat
+    fn icon(&self) -> IconOrSvg {
+        IconOrSvg::Icon(IconName::AiOpenAiCompat)
     }
 
-    fn default_model(&self, cx: &App) -> Option<Arc<dyn LanguageModel>> {
-        self.state
-            .read(cx)
-            .settings
-            .available_models
+    fn default_model(&self, cx: &App) -> Option<LanguageModel> {
+        self.available_models(cx)
             .first()
-            .map(|model| self.create_language_model(model.clone()))
+            .map(|model| self.language_model(model))
     }
 
-    fn default_fast_model(&self, _cx: &App) -> Option<Arc<dyn LanguageModel>> {
+    fn default_fast_model(&self, _cx: &App) -> Option<LanguageModel> {
         None
     }
 
-    fn provided_models(&self, cx: &App) -> Vec<Arc<dyn LanguageModel>> {
-        self.state
-            .read(cx)
-            .settings
-            .available_models
+    fn provided_models(&self, cx: &App) -> Vec<LanguageModel> {
+        self.available_models(cx)
             .iter()
-            .map(|model| self.create_language_model(model.clone()))
+            .map(|model| self.language_model(model))
             .collect()
     }
 
@@ -222,301 +268,436 @@ impl LanguageModelProvider for OpenAiCompatibleLanguageModelProvider {
         self.state.update(cx, |state, cx| state.authenticate(cx))
     }
 
-    fn configuration_view(&self, window: &mut Window, cx: &mut App) -> AnyView {
-        cx.new(|cx| ConfigurationView::new(self.state.clone(), window, cx))
-            .into()
-    }
-
-    fn reset_credentials(&self, cx: &mut App) -> Task<Result<()>> {
-        self.state.update(cx, |state, cx| state.reset_api_key(cx))
-    }
-}
-
-pub struct OpenAiCompatibleLanguageModel {
-    id: LanguageModelId,
-    provider_id: LanguageModelProviderId,
-    provider_name: LanguageModelProviderName,
-    model: AvailableModel,
-    state: gpui::Entity<State>,
-    http_client: Arc<dyn HttpClient>,
-    request_limiter: RateLimiter,
-}
-
-impl OpenAiCompatibleLanguageModel {
-    fn stream_completion(
-        &self,
-        request: open_ai::Request,
-        cx: &AsyncApp,
-    ) -> BoxFuture<'static, Result<futures::stream::BoxStream<'static, Result<ResponseStreamEvent>>>>
-    {
-        let http_client = self.http_client.clone();
-        let Ok((api_key, api_url)) = cx.read_entity(&self.state, |state, _| {
-            (state.api_key.clone(), state.settings.api_url.clone())
-        }) else {
-            return futures::future::ready(Err(anyhow!("App state dropped"))).boxed();
-        };
-
-        let provider = self.provider_name.clone();
-        let future = self.request_limiter.stream(async move {
-            let Some(api_key) = api_key else {
-                return Err(LanguageModelCompletionError::NoApiKey { provider });
-            };
-            let request = stream_completion(http_client.as_ref(), &api_url, &api_key, request);
-            let response = request.await?;
-            Ok(response)
-        });
-
-        async move { Ok(future.await?.boxed()) }.boxed()
-    }
-}
-
-impl LanguageModel for OpenAiCompatibleLanguageModel {
-    fn id(&self) -> LanguageModelId {
-        self.id.clone()
-    }
-
-    fn name(&self) -> LanguageModelName {
-        LanguageModelName::from(
-            self.model
-                .display_name
-                .clone()
-                .unwrap_or_else(|| self.model.name.clone()),
-        )
-    }
-
-    fn provider_id(&self) -> LanguageModelProviderId {
-        self.provider_id.clone()
-    }
-
-    fn provider_name(&self) -> LanguageModelProviderName {
-        self.provider_name.clone()
-    }
-
-    fn supports_tools(&self) -> bool {
-        true
-    }
-
-    fn supports_images(&self) -> bool {
-        false
-    }
-
-    fn supports_tool_choice(&self, choice: LanguageModelToolChoice) -> bool {
-        match choice {
-            LanguageModelToolChoice::Auto => true,
-            LanguageModelToolChoice::Any => true,
-            LanguageModelToolChoice::None => true,
-        }
-    }
-
-    fn telemetry_id(&self) -> String {
-        format!("openai/{}", self.model.name)
-    }
-
-    fn max_token_count(&self) -> u64 {
-        self.model.max_tokens
-    }
-
-    fn max_output_tokens(&self) -> Option<u64> {
-        self.model.max_output_tokens
-    }
-
-    fn count_tokens(
-        &self,
-        request: LanguageModelRequest,
-        cx: &App,
-    ) -> BoxFuture<'static, Result<u64>> {
-        let max_token_count = self.max_token_count();
-        cx.background_spawn(async move {
-            let messages = super::open_ai::collect_tiktoken_messages(request);
-            let model = if max_token_count >= 100_000 {
-                // If the max tokens is 100k or more, it is likely the o200k_base tokenizer from gpt4o
-                "gpt-4o"
-            } else {
-                // Otherwise fallback to gpt-4, since only cl100k_base and o200k_base are
-                // supported with this tiktoken method
-                "gpt-4"
-            };
-            tiktoken_rs::num_tokens_from_messages(model, &messages).map(|tokens| tokens as u64)
-        })
-        .boxed()
-    }
-
-    fn stream_completion(
-        &self,
-        request: LanguageModelRequest,
-        cx: &AsyncApp,
-    ) -> BoxFuture<
-        'static,
-        Result<
-            futures::stream::BoxStream<
-                'static,
-                Result<LanguageModelCompletionEvent, LanguageModelCompletionError>,
-            >,
-            LanguageModelCompletionError,
-        >,
-    > {
-        let request = into_open_ai(request, &self.model.name, true, self.max_output_tokens());
-        let completions = self.stream_completion(request, cx);
-        async move {
-            let mapper = OpenAiEventMapper::new();
-            Ok(mapper.map_stream(completions.await?).boxed())
-        }
-        .boxed()
-    }
-}
-
-struct ConfigurationView {
-    api_key_editor: Entity<SingleLineInput>,
-    state: gpui::Entity<State>,
-    load_credentials_task: Option<Task<()>>,
-}
-
-impl ConfigurationView {
-    fn new(state: gpui::Entity<State>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let api_key_editor = cx.new(|cx| {
-            SingleLineInput::new(
-                window,
-                cx,
-                "000000000000000000000000000000000000000000000000000",
-            )
-        });
-
-        cx.observe(&state, |_, _, cx| {
-            cx.notify();
-        })
-        .detach();
-
-        let load_credentials_task = Some(cx.spawn_in(window, {
-            let state = state.clone();
-            async move |this, cx| {
-                if let Some(task) = state
-                    .update(cx, |state, cx| state.authenticate(cx))
-                    .log_err()
-                {
-                    // We don't log an error, because "not signed in" is also an error.
-                    let _ = task.await;
-                }
-                this.update(cx, |this, cx| {
-                    this.load_credentials_task = None;
-                    cx.notify();
-                })
-                .log_err();
-            }
-        }));
-
-        Self {
-            api_key_editor,
-            state,
-            load_credentials_task,
-        }
-    }
-
-    fn save_api_key(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        let api_key = self
-            .api_key_editor
-            .read(cx)
-            .editor()
-            .read(cx)
-            .text(cx)
-            .trim()
-            .to_string();
-
-        // Don't proceed if no API key is provided and we're not authenticated
-        if api_key.is_empty() && !self.state.read(cx).is_authenticated() {
-            return;
-        }
-
+    fn settings_view(&self, _cx: &mut App) -> Option<ProviderSettingsView> {
         let state = self.state.clone();
-        cx.spawn_in(window, async move |_, cx| {
-            state
-                .update(cx, |state, cx| state.set_api_key(api_key, cx))?
-                .await
-        })
-        .detach_and_log_err(cx);
-
-        cx.notify();
-    }
-
-    fn reset_api_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.api_key_editor.update(cx, |input, cx| {
-            input.editor.update(cx, |editor, cx| {
-                editor.set_text("", window, cx);
-            });
-        });
-
-        let state = self.state.clone();
-        cx.spawn_in(window, async move |_, cx| {
-            state.update(cx, |state, cx| state.reset_api_key(cx))?.await
-        })
-        .detach_and_log_err(cx);
-
-        cx.notify();
-    }
-
-    fn should_render_editor(&self, cx: &mut Context<Self>) -> bool {
-        !self.state.read(cx).is_authenticated()
-    }
-}
-
-impl Render for ConfigurationView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let env_var_set = self.state.read(cx).api_key_from_env;
-        let env_var_name = self.state.read(cx).env_var_name.clone();
-
-        let api_key_section = if self.should_render_editor(cx) {
-            v_flex()
-                .on_action(cx.listener(Self::save_api_key))
-                .child(Label::new("To use Zed's agent with an OpenAI-compatible provider, you need to add an API key."))
-                .child(
-                    div()
-                        .pt(DynamicSpacing::Base04.rems(cx))
-                        .child(self.api_key_editor.clone())
-                )
-                .child(
-                    Label::new(
-                        format!("You can also assign the {env_var_name} environment variable and restart Zed."),
+        Some(ProviderSettingsView::SubPage(SubPageProviderSettings::new(
+            move |window, cx| {
+                cx.new(|cx| {
+                    ApiCompatibleProviderConfigurationView::new(
+                        state.clone(),
+                        "OpenAI",
+                        API_KEY_PLACEHOLDER,
+                        window,
+                        cx,
                     )
-                    .size(LabelSize::Small).color(Color::Muted),
-                )
-                .into_any()
+                })
+                .into()
+            },
+        )))
+    }
+
+    fn set_api_key(&self, api_key: Option<String>, cx: &mut App) -> Task<Result<()>> {
+        self.state
+            .update(cx, |state, cx| state.set_api_key(api_key, cx))
+    }
+}
+
+impl LanguageModelClient for OpenAiCompatibleLanguageModelProvider {
+    fn stream_completion(
+        &self,
+        model: &LanguageModel,
+        mut request: LanguageModelRequest,
+        cx: &AsyncApp,
+    ) -> BoxFuture<'static, Result<LanguageModelCompletionStream, LanguageModelCompletionError>>
+    {
+        let config = match cx.update(|cx| self.config(model, cx)) {
+            Ok(config) => config,
+            Err(error) => return async move { Err(error) }.boxed(),
+        };
+        let request_limiter = self.request_limiters.for_model(&model.id);
+        // `speed` can leak in from a parent thread's model; this provider never
+        // supports fast mode, and arbitrary compatible endpoints reject `service_tier`.
+        request.speed = None;
+
+        if config.capabilities.chat_completions {
+            let reasoning_effort = chat_completion_reasoning_effort(&request, &config);
+            let request = match into_open_ai(
+                request,
+                &config.name,
+                config.capabilities.parallel_tool_calls,
+                config.capabilities.prompt_cache_key,
+                config.max_output_tokens,
+                chat_completion_max_tokens_parameter(&config),
+                reasoning_effort,
+                config.capabilities.interleaved_reasoning,
+            ) {
+                Ok(request) => request,
+                Err(error) => return async move { Err(error.into()) }.boxed(),
+            };
+            let completions = self.stream_chat_completion(&request_limiter, request, cx);
+            let executor = cx.background_executor().clone();
+            async move {
+                let mapper = ChatCompletionEventMapper::new();
+                Ok(language_model::stream_in_background(
+                    mapper.map_stream(completions.await?).boxed(),
+                    executor,
+                ))
+            }
+            .boxed()
         } else {
-            h_flex()
-                .mt_1()
-                .p_1()
-                .justify_between()
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().colors().border)
-                .bg(cx.theme().colors().background)
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(Icon::new(IconName::Check).color(Color::Success))
-                        .child(Label::new(if env_var_set {
-                            format!("API key set in {env_var_name} environment variable.")
-                        } else {
-                            "API key configured.".to_string()
-                        })),
-                )
-                .child(
-                    Button::new("reset-api-key", "Reset API Key")
-                        .label_size(LabelSize::Small)
-                        .icon(IconName::Undo)
-                        .icon_size(IconSize::Small)
-                        .icon_position(IconPosition::Start)
-                        .layer(ElevationIndex::ModalSurface)
-                        .when(env_var_set, |this| {
-                            this.tooltip(Tooltip::text(format!("To reset your API key, unset the {env_var_name} environment variable.")))
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| this.reset_api_key(window, cx))),
-                )
-                .into_any()
+            disable_response_thinking_for_none_effort(&mut request, &config);
+            let request = match into_open_ai_response(
+                request,
+                &config.name,
+                config.capabilities.parallel_tool_calls,
+                config.capabilities.prompt_cache_key,
+                config.max_output_tokens,
+                default_thinking_reasoning_effort(&config),
+                supports_none_reasoning_effort(&config),
+                &self.id,
+            ) {
+                Ok(request) => request,
+                Err(error) => return async move { Err(error.into()) }.boxed(),
+            };
+            let completions = self.stream_response(&request_limiter, request, cx);
+            let compaction_state_owner = self.id.clone();
+            let executor = cx.background_executor().clone();
+            async move {
+                let mapper = OpenAiResponseEventMapper::new(compaction_state_owner);
+                Ok(language_model::stream_in_background(
+                    mapper.map_stream(completions.await?).boxed(),
+                    executor,
+                ))
+            }
+            .boxed()
+        }
+    }
+}
+
+fn default_thinking_reasoning_effort(model: &AvailableModel) -> Option<open_ai::ReasoningEffort> {
+    model
+        .reasoning_effort
+        .filter(|effort| *effort != open_ai::ReasoningEffort::None)
+}
+
+fn supported_thinking_effort_levels(model: &AvailableModel) -> Vec<LanguageModelEffortLevel> {
+    let Some(default_effort) = default_thinking_reasoning_effort(model) else {
+        return Vec::new();
+    };
+
+    open_ai::ReasoningEffort::OPENAI_COMPATIBLE_SELECTABLE
+        .into_iter()
+        .map(|effort| LanguageModelEffortLevel {
+            name: effort.label().into(),
+            value: effort.value().into(),
+            is_default: effort == default_effort,
+            supports_disabling_thinking: None,
+        })
+        .collect()
+}
+
+fn selected_thinking_reasoning_effort(
+    request: &LanguageModelRequest,
+) -> Option<open_ai::ReasoningEffort> {
+    request
+        .thinking_effort
+        .as_deref()
+        .and_then(|effort| effort.parse::<open_ai::ReasoningEffort>().ok())
+        .filter(|effort| *effort != open_ai::ReasoningEffort::None)
+}
+
+fn chat_completion_max_tokens_parameter(
+    model: &AvailableModel,
+) -> crate::provider::open_ai::ChatCompletionMaxTokensParameter {
+    if model.capabilities.max_tokens_parameter {
+        crate::provider::open_ai::ChatCompletionMaxTokensParameter::MaxTokens
+    } else {
+        crate::provider::open_ai::ChatCompletionMaxTokensParameter::MaxCompletionTokens
+    }
+}
+
+fn supports_none_reasoning_effort(model: &AvailableModel) -> bool {
+    model.reasoning_effort.is_some()
+}
+
+fn chat_completion_reasoning_effort(
+    request: &LanguageModelRequest,
+    model: &AvailableModel,
+) -> Option<open_ai::ReasoningEffort> {
+    if model.reasoning_effort == Some(open_ai::ReasoningEffort::None) {
+        return Some(open_ai::ReasoningEffort::None);
+    }
+
+    if request.thinking_allowed {
+        selected_thinking_reasoning_effort(request)
+            .or_else(|| default_thinking_reasoning_effort(model))
+    } else if supports_none_reasoning_effort(model) {
+        Some(open_ai::ReasoningEffort::None)
+    } else {
+        None
+    }
+}
+
+fn disable_response_thinking_for_none_effort(
+    request: &mut LanguageModelRequest,
+    model: &AvailableModel,
+) {
+    if model.reasoning_effort == Some(open_ai::ReasoningEffort::None) {
+        request.thinking_allowed = false;
+        request.thinking_effort = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use serde_json::json;
+
+    fn available_model(reasoning_effort: Option<open_ai::ReasoningEffort>) -> AvailableModel {
+        AvailableModel {
+            name: "custom-model".to_string(),
+            display_name: None,
+            max_tokens: 128_000,
+            max_output_tokens: None,
+            max_completion_tokens: None,
+            reasoning_effort,
+            capabilities: ModelCapabilities {
+                chat_completions: false,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn configured_reasoning_effort_supports_thinking() {
+        assert_eq!(
+            default_thinking_reasoning_effort(&available_model(Some(
+                open_ai::ReasoningEffort::High
+            ))),
+            Some(open_ai::ReasoningEffort::High)
+        );
+    }
+
+    #[test]
+    fn missing_or_none_reasoning_effort_does_not_support_thinking() {
+        assert_eq!(
+            default_thinking_reasoning_effort(&available_model(None)),
+            None
+        );
+        assert_eq!(
+            default_thinking_reasoning_effort(&available_model(Some(
+                open_ai::ReasoningEffort::None
+            ))),
+            None
+        );
+    }
+
+    #[test]
+    fn supported_thinking_effort_levels_use_configured_effort_as_default() {
+        let effort_levels = supported_thinking_effort_levels(&available_model(Some(
+            open_ai::ReasoningEffort::High,
+        )));
+        let values = effort_levels
+            .iter()
+            .map(|level| level.value.as_ref())
+            .collect::<Vec<_>>();
+
+        assert_eq!(values, ["minimal", "low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(
+            effort_levels
+                .iter()
+                .find(|level| level.is_default)
+                .map(|level| level.value.as_ref()),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn supported_thinking_effort_levels_hide_missing_or_none_effort() {
+        assert!(supported_thinking_effort_levels(&available_model(None)).is_empty());
+        assert!(
+            supported_thinking_effort_levels(&available_model(Some(
+                open_ai::ReasoningEffort::None
+            )))
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn chat_completion_reasoning_effort_honors_request_and_configured_effort() {
+        let model = available_model(Some(open_ai::ReasoningEffort::Medium));
+        let mut request = LanguageModelRequest {
+            thinking_allowed: true,
+            ..Default::default()
         };
 
-        if self.load_credentials_task.is_some() {
-            div().child(Label::new("Loading credentials…")).into_any()
-        } else {
-            v_flex().size_full().child(api_key_section).into_any()
-        }
+        assert_eq!(
+            chat_completion_reasoning_effort(&request, &model),
+            Some(open_ai::ReasoningEffort::Medium)
+        );
+
+        request.thinking_effort = Some("high".to_string());
+        assert_eq!(
+            chat_completion_reasoning_effort(&request, &model),
+            Some(open_ai::ReasoningEffort::High)
+        );
+
+        request.thinking_effort = Some("not-supported".to_string());
+        assert_eq!(
+            chat_completion_reasoning_effort(&request, &model),
+            Some(open_ai::ReasoningEffort::Medium)
+        );
+
+        request.thinking_allowed = false;
+        assert_eq!(
+            chat_completion_reasoning_effort(&request, &model),
+            Some(open_ai::ReasoningEffort::None)
+        );
+    }
+
+    #[test]
+    fn chat_completion_reasoning_effort_omits_missing_effort() {
+        let model = available_model(None);
+        let request = LanguageModelRequest {
+            thinking_allowed: false,
+            ..Default::default()
+        };
+
+        assert_eq!(chat_completion_reasoning_effort(&request, &model), None);
+    }
+
+    #[test]
+    fn chat_completion_reasoning_effort_preserves_explicit_none() {
+        let model = available_model(Some(open_ai::ReasoningEffort::None));
+        let request = LanguageModelRequest {
+            thinking_allowed: true,
+            thinking_effort: Some("high".to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            chat_completion_reasoning_effort(&request, &model),
+            Some(open_ai::ReasoningEffort::None)
+        );
+    }
+
+    #[test]
+    fn chat_completion_max_tokens_parameter_defaults_to_max_completion_tokens() {
+        let model = available_model(Some(open_ai::ReasoningEffort::Medium));
+
+        assert_eq!(
+            chat_completion_max_tokens_parameter(&model),
+            crate::provider::open_ai::ChatCompletionMaxTokensParameter::MaxCompletionTokens
+        );
+    }
+
+    #[test]
+    fn chat_completion_max_tokens_parameter_uses_max_tokens_when_configured() {
+        let mut model = available_model(Some(open_ai::ReasoningEffort::Medium));
+        model.capabilities.max_tokens_parameter = true;
+
+        assert_eq!(
+            chat_completion_max_tokens_parameter(&model),
+            crate::provider::open_ai::ChatCompletionMaxTokensParameter::MaxTokens
+        );
+    }
+
+    #[test]
+    fn response_request_includes_reasoning_when_effort_is_configured() {
+        let model = available_model(Some(open_ai::ReasoningEffort::High));
+        let request = LanguageModelRequest {
+            thinking_allowed: true,
+            ..Default::default()
+        };
+
+        let request = into_open_ai_response(
+            request,
+            &model.name,
+            model.capabilities.parallel_tool_calls,
+            model.capabilities.prompt_cache_key,
+            model.max_output_tokens,
+            default_thinking_reasoning_effort(&model),
+            supports_none_reasoning_effort(&model),
+            &LanguageModelProviderId::new("test-compatible-provider"),
+        )
+        .unwrap();
+        let serialized = serde_json::to_value(request).unwrap();
+
+        assert_eq!(
+            serialized["reasoning"],
+            json!({ "effort": "high", "summary": "auto" })
+        );
+        assert_eq!(
+            serialized["include"],
+            json!(["reasoning.encrypted_content"])
+        );
+    }
+
+    #[test]
+    fn response_request_omits_reasoning_when_effort_is_missing() {
+        let model = available_model(None);
+        let request = LanguageModelRequest {
+            thinking_allowed: true,
+            ..Default::default()
+        };
+
+        let request = into_open_ai_response(
+            request,
+            &model.name,
+            model.capabilities.parallel_tool_calls,
+            model.capabilities.prompt_cache_key,
+            model.max_output_tokens,
+            default_thinking_reasoning_effort(&model),
+            supports_none_reasoning_effort(&model),
+            &LanguageModelProviderId::new("test-compatible-provider"),
+        )
+        .unwrap();
+        let serialized = serde_json::to_value(request).unwrap();
+
+        assert_eq!(serialized.get("reasoning"), None);
+        assert_eq!(serialized.get("include"), None);
+    }
+
+    #[test]
+    fn chat_completion_request_includes_selected_reasoning_effort() {
+        let mut model = available_model(Some(open_ai::ReasoningEffort::Medium));
+        model.capabilities.chat_completions = true;
+        let request = LanguageModelRequest {
+            thinking_allowed: true,
+            thinking_effort: Some("high".to_string()),
+            ..Default::default()
+        };
+        let reasoning_effort = chat_completion_reasoning_effort(&request, &model);
+
+        let request = into_open_ai(
+            request,
+            &model.name,
+            model.capabilities.parallel_tool_calls,
+            model.capabilities.prompt_cache_key,
+            model.max_output_tokens,
+            chat_completion_max_tokens_parameter(&model),
+            reasoning_effort,
+            model.capabilities.interleaved_reasoning,
+        )
+        .unwrap();
+        let serialized = serde_json::to_value(request).unwrap();
+
+        assert_eq!(serialized["reasoning_effort"], json!("high"));
+    }
+
+    #[test]
+    fn configured_reasoning_effort_supports_none_reasoning_effort() {
+        assert!(supports_none_reasoning_effort(&available_model(Some(
+            open_ai::ReasoningEffort::Medium
+        ))));
+        assert!(supports_none_reasoning_effort(&available_model(Some(
+            open_ai::ReasoningEffort::None
+        ))));
+        assert!(!supports_none_reasoning_effort(&available_model(None)));
+    }
+
+    #[test]
+    fn response_thinking_effort_preserves_explicit_none() {
+        let model = available_model(Some(open_ai::ReasoningEffort::None));
+        let mut request = LanguageModelRequest {
+            thinking_allowed: true,
+            thinking_effort: Some("high".to_string()),
+            ..Default::default()
+        };
+
+        disable_response_thinking_for_none_effort(&mut request, &model);
+        assert!(!request.thinking_allowed);
+        assert_eq!(request.thinking_effort, None);
     }
 }

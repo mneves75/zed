@@ -10,14 +10,24 @@ workspace = true
 
 [lib]
 path = "src/askpass.rs"
+doctest = false
 
 [dependencies]
 anyhow.workspace = true
 futures.workspace = true
 gpui.workspace = true
 net.workspace = true
-parking_lot.workspace = true
 smol.workspace = true
+log.workspace = true
 tempfile.workspace = true
 util.workspace = true
-workspace-hack.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+which.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = ["Win32_Security_Cryptography"] }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

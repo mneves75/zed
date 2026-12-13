@@ -2,6 +2,7 @@ use crate::Result;
 use rpc::proto;
 use sea_orm::{DbErr, entity::prelude::*};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 #[macro_export]
 macro_rules! id_type {
@@ -20,24 +21,17 @@ macro_rules! id_type {
             Deserialize,
             DeriveValueType,
         )]
-        #[allow(missing_docs)]
         #[serde(transparent)]
         pub struct $name(pub i32);
 
         impl $name {
-            #[allow(unused)]
-            #[allow(missing_docs)]
             pub const MAX: Self = Self(i32::MAX);
 
-            #[allow(unused)]
-            #[allow(missing_docs)]
             pub fn from_proto(value: u64) -> Self {
                 debug_assert!(value != 0);
                 Self(value as i32)
             }
 
-            #[allow(unused)]
-            #[allow(missing_docs)]
             pub fn to_proto(self) -> u64 {
                 self.0 as u64
             }
@@ -69,10 +63,6 @@ macro_rules! id_type {
     };
 }
 
-id_type!(AccessTokenId);
-id_type!(BillingCustomerId);
-id_type!(BillingSubscriptionId);
-id_type!(BillingPreferencesId);
 id_type!(BufferId);
 id_type!(ChannelBufferCollaboratorId);
 id_type!(ChannelChatParticipantId);
@@ -80,9 +70,7 @@ id_type!(ChannelId);
 id_type!(ChannelMemberId);
 id_type!(ContactId);
 id_type!(ExtensionId);
-id_type!(FlagId);
 id_type!(FollowerId);
-id_type!(HostedProjectId);
 id_type!(MessageId);
 id_type!(NotificationId);
 id_type!(NotificationKindId);
@@ -92,8 +80,40 @@ id_type!(ReplicaId);
 id_type!(RoomId);
 id_type!(RoomParticipantId);
 id_type!(ServerId);
-id_type!(SignupId);
 id_type!(UserId);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, DeriveValueType)]
+pub struct SharedThreadId(pub Uuid);
+
+impl SharedThreadId {
+    pub fn from_proto(id: String) -> Option<Self> {
+        Uuid::parse_str(&id).ok().map(SharedThreadId)
+    }
+
+    pub fn to_proto(self) -> String {
+        self.0.to_string()
+    }
+}
+
+impl sea_orm::TryFromU64 for SharedThreadId {
+    fn try_from_u64(_n: u64) -> std::result::Result<Self, DbErr> {
+        Err(DbErr::ConvertFromU64(
+            "SharedThreadId uses UUID and cannot be converted from u64",
+        ))
+    }
+}
+
+impl sea_orm::sea_query::Nullable for SharedThreadId {
+    fn null() -> Value {
+        Value::Uuid(None)
+    }
+}
+
+impl std::fmt::Display for SharedThreadId {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 /// ChannelRole gives you permissions for both channels and calls.
 #[derive(
@@ -149,24 +169,6 @@ impl ChannelRole {
             Admin | Member => true,
             Guest | Talker => visibility == ChannelVisibility::Public,
             Banned => false,
-        }
-    }
-
-    /// True if the role allows access to all descendant channels
-    pub fn can_see_all_descendants(&self) -> bool {
-        use ChannelRole::*;
-        match self {
-            Admin | Member => true,
-            Guest | Talker | Banned => false,
-        }
-    }
-
-    /// True if the role only allows access to public descendant channels
-    pub fn can_only_see_public_descendants(&self) -> bool {
-        use ChannelRole::*;
-        match self {
-            Guest | Talker => true,
-            Admin | Member | Banned => false,
         }
     }
 

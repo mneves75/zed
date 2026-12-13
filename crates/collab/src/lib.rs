@@ -1,18 +1,11 @@
 pub mod api;
 pub mod auth;
 pub mod db;
+pub mod entities;
 pub mod env;
 pub mod executor;
-pub mod llm;
-pub mod migrations;
 pub mod rpc;
-pub mod seed;
-pub mod stripe_billing;
-pub mod stripe_client;
-pub mod user_backfiller;
-
-#[cfg(test)]
-mod tests;
+pub mod services;
 
 use anyhow::Context as _;
 use aws_config::{BehaviorVersion, Region};
@@ -20,15 +13,16 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
-use db::{ChannelId, Database};
+use db::Database;
 use executor::Executor;
-use llm::db::LlmDatabase;
 use serde::Deserialize;
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 use util::ResultExt;
 
-use crate::stripe_billing::StripeBilling;
-use crate::stripe_client::{RealStripeClient, StripeClient};
+use crate::services::{CloudUserService, UserService};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const REVISION: Option<&'static str> = option_env!("GITHUB_SHA");
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -36,7 +30,6 @@ pub enum Error {
     Http(StatusCode, String, HeaderMap),
     Database(sea_orm::error::DbErr),
     Internal(anyhow::Error),
-    Stripe(stripe::StripeError),
 }
 
 impl From<anyhow::Error> for Error {
@@ -48,12 +41,6 @@ impl From<anyhow::Error> for Error {
 impl From<sea_orm::error::DbErr> for Error {
     fn from(error: sea_orm::error::DbErr) -> Self {
         Self::Database(error)
-    }
-}
-
-impl From<stripe::StripeError> for Error {
-    fn from(error: stripe::StripeError) -> Self {
-        Self::Stripe(error)
     }
 }
 
@@ -85,32 +72,22 @@ impl IntoResponse for Error {
     fn into_response(self) -> axum::response::Response {
         match self {
             Error::Http(code, message, headers) => {
-                log::error!("HTTP error {}: {}", code, &message);
+                log::error!("HTTP error {code}: {message}");
                 (code, headers, message).into_response()
             }
             Error::Database(error) => {
                 log::error!(
-                    "HTTP error {}: {:?}",
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &error
+                    "HTTP error {}: {error:?}",
+                    StatusCode::INTERNAL_SERVER_ERROR
                 );
-                (StatusCode::INTERNAL_SERVER_ERROR, format!("{}", &error)).into_response()
+                (StatusCode::INTERNAL_SERVER_ERROR, format!("{error}")).into_response()
             }
             Error::Internal(error) => {
                 log::error!(
-                    "HTTP error {}: {:?}",
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &error
+                    "HTTP error {}: {error:?}",
+                    StatusCode::INTERNAL_SERVER_ERROR
                 );
-                (StatusCode::INTERNAL_SERVER_ERROR, format!("{}", &error)).into_response()
-            }
-            Error::Stripe(error) => {
-                log::error!(
-                    "HTTP error {}: {:?}",
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &error
-                );
-                (StatusCode::INTERNAL_SERVER_ERROR, format!("{}", &error)).into_response()
+                (StatusCode::INTERNAL_SERVER_ERROR, format!("{error}")).into_response()
             }
         }
     }
@@ -122,7 +99,6 @@ impl std::fmt::Debug for Error {
             Error::Http(code, message, _headers) => (code, message).fmt(f),
             Error::Database(error) => error.fmt(f),
             Error::Internal(error) => error.fmt(f),
-            Error::Stripe(error) => error.fmt(f),
         }
     }
 }
@@ -133,7 +109,6 @@ impl std::fmt::Display for Error {
             Error::Http(code, message, _) => write!(f, "{code}: {message}"),
             Error::Database(error) => error.fmt(f),
             Error::Internal(error) => error.fmt(f),
-            Error::Stripe(error) => error.fmt(f),
         }
     }
 }
@@ -144,18 +119,10 @@ impl std::error::Error for Error {}
 pub struct Config {
     pub http_port: u16,
     pub database_url: String,
-    pub migrations_path: Option<PathBuf>,
-    pub seed_path: Option<PathBuf>,
     pub database_max_connections: u32,
-    pub api_token: String,
-    pub invite_link_prefix: String,
     pub livekit_server: Option<String>,
     pub livekit_key: Option<String>,
     pub livekit_secret: Option<String>,
-    pub llm_database_url: Option<String>,
-    pub llm_database_max_connections: Option<u32>,
-    pub llm_database_migrations_path: Option<PathBuf>,
-    pub llm_api_secret: Option<String>,
     pub rust_log: Option<String>,
     pub log_json: Option<bool>,
     pub blob_store_url: Option<String>,
@@ -168,75 +135,38 @@ pub struct Config {
     pub kinesis_access_key: Option<String>,
     pub kinesis_secret_key: Option<String>,
     pub zed_environment: Arc<str>,
-    pub openai_api_key: Option<Arc<str>>,
-    pub google_ai_api_key: Option<Arc<str>>,
-    pub anthropic_api_key: Option<Arc<str>>,
-    pub anthropic_staff_api_key: Option<Arc<str>>,
-    pub llm_closed_beta_model_name: Option<Arc<str>>,
-    pub prediction_api_url: Option<Arc<str>>,
-    pub prediction_api_key: Option<Arc<str>>,
-    pub prediction_model: Option<Arc<str>>,
+    pub zed_cloud_internal_api_key: String,
     pub zed_client_checksum_seed: Option<String>,
-    pub slack_panics_webhook: Option<String>,
-    pub auto_join_channel_id: Option<ChannelId>,
-    pub stripe_api_key: Option<String>,
-    pub supermaven_admin_api_key: Option<Arc<str>>,
-    pub user_backfiller_github_access_token: Option<Arc<str>>,
 }
 
 impl Config {
-    pub fn is_development(&self) -> bool {
-        self.zed_environment == "development".into()
-    }
-
-    /// Returns the base `zed.dev` URL.
-    pub fn zed_dot_dev_url(&self) -> &str {
+    /// Returns the base Zed Cloud URL.
+    pub fn zed_cloud_url(&self) -> &str {
         match self.zed_environment.as_ref() {
-            "development" => "http://localhost:3000",
-            "staging" => "https://staging.zed.dev",
-            _ => "https://zed.dev",
+            "development" => "http://localhost:8787",
+            _ => "https://cloud.zed.dev",
         }
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "test-support")]
     pub fn test() -> Self {
         Self {
             http_port: 0,
             database_url: "".into(),
             database_max_connections: 0,
-            api_token: "".into(),
-            invite_link_prefix: "".into(),
             livekit_server: None,
             livekit_key: None,
             livekit_secret: None,
-            llm_database_url: None,
-            llm_database_max_connections: None,
-            llm_database_migrations_path: None,
-            llm_api_secret: None,
             rust_log: None,
             log_json: None,
             zed_environment: "test".into(),
+            zed_cloud_internal_api_key: "test-internal-api-key".into(),
             blob_store_url: None,
             blob_store_region: None,
             blob_store_access_key: None,
             blob_store_secret_key: None,
             blob_store_bucket: None,
-            openai_api_key: None,
-            google_ai_api_key: None,
-            anthropic_api_key: None,
-            anthropic_staff_api_key: None,
-            llm_closed_beta_model_name: None,
-            prediction_api_url: None,
-            prediction_api_key: None,
-            prediction_model: None,
             zed_client_checksum_seed: None,
-            slack_panics_webhook: None,
-            auto_join_channel_id: None,
-            migrations_path: None,
-            seed_path: None,
-            stripe_api_key: None,
-            supermaven_admin_api_key: None,
-            user_backfiller_github_access_token: None,
             kinesis_region: None,
             kinesis_access_key: None,
             kinesis_secret_key: None,
@@ -266,16 +196,12 @@ impl ServiceMode {
 
 pub struct AppState {
     pub db: Arc<Database>,
-    pub llm_db: Option<Arc<LlmDatabase>>,
+    pub http_client: Option<reqwest::Client>,
     pub livekit_client: Option<Arc<dyn livekit_api::Client>>,
     pub blob_store_client: Option<aws_sdk_s3::Client>,
-    /// This is a real instance of the Stripe client; we're working to replace references to this with the
-    /// [`StripeClient`] trait.
-    pub real_stripe_client: Option<Arc<stripe::Client>>,
-    pub stripe_client: Option<Arc<dyn StripeClient>>,
-    pub stripe_billing: Option<Arc<StripeBilling>>,
     pub executor: Executor,
     pub kinesis_client: Option<::aws_sdk_kinesis::Client>,
+    pub user_service: Arc<dyn UserService>,
     pub config: Config,
 }
 
@@ -285,20 +211,6 @@ impl AppState {
         db_options.max_connections(config.database_max_connections);
         let mut db = Database::new(db_options).await?;
         db.initialize_notification_kinds().await?;
-
-        let llm_db = if let Some((llm_database_url, llm_database_max_connections)) = config
-            .llm_database_url
-            .clone()
-            .zip(config.llm_database_max_connections)
-        {
-            let mut llm_db_options = db::ConnectOptions::new(llm_database_url);
-            llm_db_options.max_connections(llm_database_max_connections);
-            let mut llm_db = LlmDatabase::new(llm_db_options, executor.clone()).await?;
-            llm_db.initialize().await?;
-            Some(Arc::new(llm_db))
-        } else {
-            None
-        };
 
         let livekit_client = if let Some(((server, key), secret)) = config
             .livekit_server
@@ -315,37 +227,33 @@ impl AppState {
             None
         };
 
+        let user_agent = format!("Collab/{VERSION} ({})", REVISION.unwrap_or("unknown"));
+        let http_client = reqwest::Client::builder()
+            .user_agent(user_agent)
+            .build()
+            .context("failed to construct HTTP client")?;
+
         let db = Arc::new(db);
-        let stripe_client = build_stripe_client(&config).map(Arc::new).log_err();
         let this = Self {
             db: db.clone(),
-            llm_db,
+            http_client: Some(http_client.clone()),
             livekit_client,
             blob_store_client: build_blob_store_client(&config).await.log_err(),
-            stripe_billing: stripe_client
-                .clone()
-                .map(|stripe_client| Arc::new(StripeBilling::new(stripe_client))),
-            real_stripe_client: stripe_client.clone(),
-            stripe_client: stripe_client
-                .map(|stripe_client| Arc::new(RealStripeClient::new(stripe_client)) as _),
             executor,
             kinesis_client: if config.kinesis_access_key.is_some() {
                 build_kinesis_client(&config).await.log_err()
             } else {
                 None
             },
+            user_service: Arc::new(CloudUserService::new(
+                http_client,
+                config.zed_cloud_url().to_string(),
+                config.zed_cloud_internal_api_key.clone(),
+            )),
             config,
         };
         Ok(Arc::new(this))
     }
-}
-
-fn build_stripe_client(config: &Config) -> anyhow::Result<stripe::Client> {
-    let api_key = config
-        .stripe_api_key
-        .as_ref()
-        .context("missing stripe_api_key")?;
-    Ok(stripe::Client::new(api_key))
 }
 
 async fn build_blob_store_client(config: &Config) -> anyhow::Result<aws_sdk_s3::Client> {

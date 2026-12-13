@@ -9,8 +9,39 @@ use std::ffi::CString;
 use anyhow::{Context as _, Result};
 use indoc::{formatdoc, indoc};
 use libsqlite3_sys::sqlite3_exec;
+use thiserror::Error;
 
 use crate::connection::Connection;
+
+/// The database has completed migrations that the caller doesn't know about, because a newer
+/// version of the app migrated it, and they aren't all additive. Its schema may no longer match
+/// what this version expects.
+#[derive(Debug, Error)]
+#[error(
+    "{domain} has {completed} completed migrations, but only {known} are known. A newer version likely migrated this database."
+)]
+pub struct UnknownMigrationsError {
+    domain: &'static str,
+    known: usize,
+    completed: usize,
+}
+
+/// Whether a migration only creates tables or indexes, or adds columns. A version of the app
+/// that doesn't know such a migration still works, because its queries name their columns.
+/// A unique index isn't additive: rows that the older version inserts can violate it.
+fn is_additive_migration(migration: &str) -> bool {
+    migration.split(';').all(|statement| {
+        let mut words = statement.split_whitespace().map(str::to_ascii_uppercase);
+        match words.next().as_deref() {
+            None => true,
+            Some("CREATE") => matches!(words.next().as_deref(), Some("TABLE" | "INDEX")),
+            Some("ALTER") => {
+                words.next().as_deref() == Some("TABLE") && words.nth(1).as_deref() == Some("ADD")
+            }
+            _ => false,
+        }
+    })
+}
 
 impl Connection {
     fn eager_exec(&self, sql: &str) -> anyhow::Result<()> {
@@ -34,7 +65,12 @@ impl Connection {
     /// Note: Unlike everything else in SQLez, migrations are run eagerly, without first
     /// preparing the SQL statements. This makes it possible to do multi-statement schema
     /// updates in a single string without running into prepare errors.
-    pub fn migrate(&self, domain: &'static str, migrations: &[&'static str]) -> Result<()> {
+    pub fn migrate(
+        &self,
+        domain: &'static str,
+        migrations: &[&'static str],
+        should_allow_migration_change: &mut dyn FnMut(usize, &str, &str) -> bool,
+    ) -> Result<()> {
         self.with_savepoint("migrating", || {
             // Setup the migrations table unconditionally
             self.exec(indoc! {"
@@ -51,10 +87,29 @@ impl Connection {
                     ORDER BY step
                     "})?(domain)?;
 
+            if completed_migrations
+                .iter()
+                .skip(migrations.len())
+                .any(|(_, _, migration)| !is_additive_migration(migration))
+            {
+                anyhow::bail!(UnknownMigrationsError {
+                    domain,
+                    known: migrations.len(),
+                    completed: completed_migrations.len(),
+                });
+            }
+
             let mut store_completed_migration = self
                 .exec_bound("INSERT INTO migrations (domain, step, migration) VALUES (?, ?, ?)")?;
 
+            let mut did_migrate = false;
             for (index, migration) in migrations.iter().enumerate() {
+                if completed_migrations
+                    .get(index)
+                    .is_some_and(|(_, _, completed)| completed.as_str() == *migration)
+                {
+                    continue;
+                }
                 let migration =
                     sqlformat::format(migration, &sqlformat::QueryParams::None, Default::default());
                 if let Some((_, _, completed_migration)) = completed_migrations.get(index) {
@@ -67,6 +122,9 @@ impl Connection {
                     );
                     if completed_migration == migration {
                         // Migration already run. Continue
+                        continue;
+                    } else if should_allow_migration_change(index, &completed_migration, &migration)
+                    {
                         continue;
                     } else {
                         anyhow::bail!(formatdoc! {"
@@ -81,11 +139,57 @@ impl Connection {
                 }
 
                 self.eager_exec(&migration)?;
+                did_migrate = true;
                 store_completed_migration((domain, index, migration))?;
+            }
+
+            if did_migrate {
+                self.delete_rows_with_orphaned_foreign_key_references()?;
+                self.exec("PRAGMA foreign_key_check;")?()?;
             }
 
             Ok(())
         })
+    }
+
+    /// Delete any rows that were orphaned by a migration. This is needed
+    /// because we disable foreign key constraints during migrations, so
+    /// that it's possible to re-create a table with the same name, without
+    /// deleting all associated data.
+    fn delete_rows_with_orphaned_foreign_key_references(&self) -> Result<()> {
+        let foreign_key_info: Vec<(String, String, String, String)> = self.select(
+            r#"
+                SELECT DISTINCT
+                    schema.name as child_table,
+                    foreign_keys.[from] as child_key,
+                    foreign_keys.[table] as parent_table,
+                    foreign_keys.[to] as parent_key
+                FROM sqlite_schema schema
+                JOIN pragma_foreign_key_list(schema.name) foreign_keys
+                WHERE
+                    schema.type = 'table' AND
+                    schema.name NOT LIKE "sqlite_%"
+            "#,
+        )?()?;
+
+        if !foreign_key_info.is_empty() {
+            log::info!(
+                "Found {} foreign key relationships to check",
+                foreign_key_info.len()
+            );
+        }
+
+        for (child_table, child_key, parent_table, parent_key) in foreign_key_info {
+            self.exec(&format!(
+                "
+                DELETE FROM {child_table}
+                WHERE {child_key} IS NOT NULL and {child_key} NOT IN
+                (SELECT {parent_key} FROM {parent_table})
+                "
+            ))?()?;
+        }
+
+        Ok(())
     }
 }
 
@@ -93,7 +197,10 @@ impl Connection {
 mod test {
     use indoc::indoc;
 
-    use crate::connection::Connection;
+    use crate::{
+        connection::Connection,
+        migrations::{UnknownMigrationsError, is_additive_migration},
+    };
 
     #[test]
     fn test_migrations_are_added_to_table() {
@@ -108,6 +215,7 @@ mod test {
                     a TEXT,
                     b TEXT
                 )"}],
+                &mut disallow_migration_change,
             )
             .unwrap();
 
@@ -136,6 +244,7 @@ mod test {
                         d TEXT
                     )"},
                 ],
+                &mut disallow_migration_change,
             )
             .unwrap();
 
@@ -214,7 +323,11 @@ mod test {
 
         // Run the migration verifying that the row got dropped
         connection
-            .migrate("test", &["DELETE FROM test_table"])
+            .migrate(
+                "test",
+                &["DELETE FROM test_table"],
+                &mut disallow_migration_change,
+            )
             .unwrap();
         assert_eq!(
             connection
@@ -232,7 +345,11 @@ mod test {
 
         // Run the same migration again and verify that the table was left unchanged
         connection
-            .migrate("test", &["DELETE FROM test_table"])
+            .migrate(
+                "test",
+                &["DELETE FROM test_table"],
+                &mut disallow_migration_change,
+            )
             .unwrap();
         assert_eq!(
             connection
@@ -252,27 +369,28 @@ mod test {
             .migrate(
                 "test migration",
                 &[
-                    indoc! {"
-                CREATE TABLE test (
-                    col INTEGER
-                )"},
-                    indoc! {"
-                    INSERT INTO test (col) VALUES (1)"},
+                    "CREATE TABLE test (col INTEGER)",
+                    "INSERT INTO test (col) VALUES (1)",
                 ],
+                &mut disallow_migration_change,
             )
             .unwrap();
+
+        let mut migration_changed = false;
 
         // Create another migration with the same domain but different steps
         let second_migration_result = connection.migrate(
             "test migration",
             &[
-                indoc! {"
-                CREATE TABLE test (
-                    color INTEGER
-                )"},
-                indoc! {"
-                INSERT INTO test (color) VALUES (1)"},
+                "CREATE TABLE test (color INTEGER )",
+                "INSERT INTO test (color) VALUES (1)",
             ],
+            &mut |_, old, new| {
+                assert_eq!(old, "CREATE TABLE test (col INTEGER)");
+                assert_eq!(new, "CREATE TABLE test (color INTEGER)");
+                migration_changed = true;
+                false
+            },
         );
 
         // Verify new migration returns error when run
@@ -280,11 +398,47 @@ mod test {
     }
 
     #[test]
+    fn migrations_from_newer_version() {
+        let connection = Connection::open_memory(Some("migrations_from_newer_version"));
+        let migrations = [
+            "CREATE TABLE test (col INTEGER)",
+            "ALTER TABLE test ADD COLUMN added TEXT; CREATE INDEX test_col ON test (col)",
+            "ALTER TABLE test RENAME COLUMN col TO renamed",
+        ];
+        let migrate = |known| {
+            connection.migrate("test", &migrations[..known], &mut disallow_migration_change)
+        };
+
+        migrate(2).unwrap();
+        migrate(1).unwrap();
+
+        migrate(3).unwrap();
+        assert!(migrate(2).unwrap_err().is::<UnknownMigrationsError>());
+        assert!(migrate(1).unwrap_err().is::<UnknownMigrationsError>());
+    }
+
+    #[test]
+    fn non_additive_migrations() {
+        for migration in [
+            "CREATE UNIQUE INDEX test_col ON test (col)",
+            "ALTER TABLE test DROP COLUMN col",
+            "CREATE TABLE test_2 (col INTEGER); DROP TABLE test",
+            "UPDATE test SET col = 1",
+        ] {
+            assert!(!is_additive_migration(migration), "{migration}");
+        }
+    }
+
+    #[test]
     fn test_create_alter_drop() {
         let connection = Connection::open_memory(Some("test_create_alter_drop"));
 
         connection
-            .migrate("first_migration", &["CREATE TABLE table1(a TEXT) STRICT;"])
+            .migrate(
+                "first_migration",
+                &["CREATE TABLE table1(a TEXT) STRICT;"],
+                &mut disallow_migration_change,
+            )
             .unwrap();
 
         connection
@@ -305,11 +459,16 @@ mod test {
 
                     ALTER TABLE table2 RENAME TO table1;
                 "}],
+                &mut disallow_migration_change,
             )
             .unwrap();
 
         let res = &connection.select::<String>("SELECT b FROM table1").unwrap()().unwrap()[0];
 
         assert_eq!(res, "test text");
+    }
+
+    fn disallow_migration_change(_: usize, _: &str, _: &str) -> bool {
+        false
     }
 }

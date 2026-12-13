@@ -1,13 +1,17 @@
+#![expect(clippy::result_large_err)]
 use std::{path::Path, sync::Arc};
 
 use dap::{Scope, StackFrame, Variable, requests::Variables};
 use editor::{Editor, EditorMode, MultiBuffer};
 use gpui::{BackgroundExecutor, TestAppContext, VisualTestContext};
-use language::{Language, LanguageConfig, LanguageMatcher, tree_sitter_python, tree_sitter_rust};
+use language::{
+    Language, LanguageConfig, LanguageMatcher, rust_lang, tree_sitter_python,
+    tree_sitter_typescript,
+};
 use project::{FakeFs, Project};
 use serde_json::json;
 use unindent::Unindent as _;
-use util::path;
+use util::{path, rel_path::rel_path};
 
 use crate::{
     debugger_panel::DebugPanel,
@@ -215,13 +219,13 @@ fn main() {
 
     let buffer = project
         .update(cx, |project, cx| {
-            project.open_buffer((worktree_id, "main.rs"), cx)
+            project.open_buffer((worktree_id, rel_path("main.rs")), cx)
         })
         .await
         .unwrap();
 
     buffer.update(cx, |buffer, cx| {
-        buffer.set_language(Some(Arc::new(rust_lang())), cx);
+        buffer.set_language(Some(rust_lang()), cx);
     });
 
     let (editor, cx) = cx.add_window_view(|window, cx| {
@@ -1518,23 +1522,6 @@ fn main() {
     });
 }
 
-fn rust_lang() -> Language {
-    let debug_variables_query = include_str!("../../../languages/src/rust/debugger.scm");
-    Language::new(
-        LanguageConfig {
-            name: "Rust".into(),
-            matcher: LanguageMatcher {
-                path_suffixes: vec!["rs".to_string()],
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        Some(tree_sitter_rust::LANGUAGE.into()),
-    )
-    .with_debug_variables_query(debug_variables_query)
-    .unwrap()
-}
-
 #[gpui::test]
 async fn test_python_inline_values(executor: BackgroundExecutor, cx: &mut TestAppContext) {
     init_test(cx);
@@ -1584,7 +1571,7 @@ def process_data(untyped_param, typed_param: int, another_typed: str):
 
     let buffer = project
         .update(cx, |project, cx| {
-            project.open_buffer((worktree_id, "main.py"), cx)
+            project.open_buffer((worktree_id, rel_path("main.py")), cx)
         })
         .await
         .unwrap();
@@ -1840,14 +1827,15 @@ def process_data(untyped_param, typed_param: int, another_typed: str):
 }
 
 fn python_lang() -> Language {
-    let debug_variables_query = include_str!("../../../languages/src/python/debugger.scm");
+    let debug_variables_query = include_str!("../../../grammars/src/python/debugger.scm");
     Language::new(
         LanguageConfig {
             name: "Python".into(),
-            matcher: LanguageMatcher {
-                path_suffixes: vec!["py".to_string()],
+            matcher: (LanguageMatcher {
+                path_suffixes: vec!["py".into()],
                 ..Default::default()
-            },
+            })
+            .into(),
             ..Default::default()
         },
         Some(tree_sitter_python::LANGUAGE.into()),
@@ -1856,21 +1844,24 @@ fn python_lang() -> Language {
     .unwrap()
 }
 
-fn go_lang() -> Language {
-    let debug_variables_query = include_str!("../../../languages/src/go/debugger.scm");
-    Language::new(
-        LanguageConfig {
-            name: "Go".into(),
-            matcher: LanguageMatcher {
-                path_suffixes: vec!["go".to_string()],
+fn go_lang() -> Arc<Language> {
+    let debug_variables_query = include_str!("../../../grammars/src/go/debugger.scm");
+    Arc::new(
+        Language::new(
+            LanguageConfig {
+                name: "Go".into(),
+                matcher: (LanguageMatcher {
+                    path_suffixes: vec!["go".into()],
+                    ..Default::default()
+                })
+                .into(),
                 ..Default::default()
             },
-            ..Default::default()
-        },
-        Some(tree_sitter_go::LANGUAGE.into()),
+            Some(tree_sitter_go::LANGUAGE.into()),
+        )
+        .with_debug_variables_query(debug_variables_query)
+        .unwrap(),
     )
-    .with_debug_variables_query(debug_variables_query)
-    .unwrap()
 }
 
 /// Test utility function for inline values testing
@@ -1888,7 +1879,7 @@ async fn test_inline_values_util(
     before: &str,
     after: &str,
     active_debug_line: Option<usize>,
-    language: Language,
+    language: Arc<Language>,
     executor: BackgroundExecutor,
     cx: &mut TestAppContext,
 ) {
@@ -2082,13 +2073,13 @@ async fn test_inline_values_util(
 
     let buffer = project
         .update(cx, |project, cx| {
-            project.open_buffer((worktree_id, "main.rs"), cx)
+            project.open_buffer((worktree_id, rel_path("main.rs")), cx)
         })
         .await
         .unwrap();
 
     buffer.update(cx, |buffer, cx| {
-        buffer.set_language(Some(Arc::new(language)), cx);
+        buffer.set_language(Some(language), cx);
     });
 
     let (editor, cx) = cx.add_window_view(|window, cx| {
@@ -2267,6 +2258,269 @@ fn main() {
         &after,
         None,
         rust_lang(),
+        executor,
+        cx,
+    )
+    .await;
+}
+
+fn javascript_lang() -> Arc<Language> {
+    let debug_variables_query = include_str!("../../../grammars/src/javascript/debugger.scm");
+    Arc::new(
+        Language::new(
+            LanguageConfig {
+                name: "JavaScript".into(),
+                matcher: (LanguageMatcher {
+                    path_suffixes: vec!["js".into()],
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+            Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        )
+        .with_debug_variables_query(debug_variables_query)
+        .unwrap(),
+    )
+}
+
+fn typescript_lang() -> Arc<Language> {
+    let debug_variables_query = include_str!("../../../grammars/src/typescript/debugger.scm");
+    Arc::new(
+        Language::new(
+            LanguageConfig {
+                name: "TypeScript".into(),
+                matcher: (LanguageMatcher {
+                    path_suffixes: vec!["ts".into()],
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+            Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        )
+        .with_debug_variables_query(debug_variables_query)
+        .unwrap(),
+    )
+}
+
+fn tsx_lang() -> Arc<Language> {
+    let debug_variables_query = include_str!("../../../grammars/src/tsx/debugger.scm");
+    Arc::new(
+        Language::new(
+            LanguageConfig {
+                name: "TSX".into(),
+                matcher: (LanguageMatcher {
+                    path_suffixes: vec!["tsx".into()],
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+            Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+        )
+        .with_debug_variables_query(debug_variables_query)
+        .unwrap(),
+    )
+}
+
+#[gpui::test]
+async fn test_javascript_inline_values(executor: BackgroundExecutor, cx: &mut TestAppContext) {
+    let variables = [
+        ("x", "10"),
+        ("y", "20"),
+        ("sum", "30"),
+        ("message", "Hello"),
+    ];
+
+    let before = r#"
+function calculate() {
+    const x = 10;
+    const y = 20;
+    const sum = x + y;
+    const message = "Hello";
+    console.log(message, "Sum:", sum);
+}
+"#
+    .unindent();
+
+    let after = r#"
+function calculate() {
+    const x: 10 = 10;
+    const y: 20 = 20;
+    const sum: 30 = x: 10 + y: 20;
+    const message: Hello = "Hello";
+    console.log(message, "Sum:", sum);
+}
+"#
+    .unindent();
+
+    test_inline_values_util(
+        &variables,
+        &[],
+        &before,
+        &after,
+        None,
+        javascript_lang(),
+        executor,
+        cx,
+    )
+    .await;
+}
+
+#[gpui::test]
+async fn test_typescript_inline_values(executor: BackgroundExecutor, cx: &mut TestAppContext) {
+    let variables = [
+        ("count", "42"),
+        ("name", "Alice"),
+        ("result", "84"),
+        ("i", "3"),
+    ];
+
+    let before = r#"
+function processData(count: number, name: string): number {
+    let result = count * 2;
+    for (let i = 0; i < 5; i++) {
+        console.log(i);
+    }
+    return result;
+}
+"#
+    .unindent();
+
+    let after = r#"
+function processData(count: number, name: string): number {
+    let result: 84 = count: 42 * 2;
+    for (let i: 3 = 0; i: 3 < 5; i: 3++) {
+        console.log(i);
+    }
+    return result: 84;
+}
+"#
+    .unindent();
+
+    test_inline_values_util(
+        &variables,
+        &[],
+        &before,
+        &after,
+        None,
+        typescript_lang(),
+        executor,
+        cx,
+    )
+    .await;
+}
+
+#[gpui::test]
+async fn test_tsx_inline_values(executor: BackgroundExecutor, cx: &mut TestAppContext) {
+    let variables = [("count", "5"), ("message", "Hello React")];
+
+    let before = r#"
+const Counter = () => {
+    const count = 5;
+    const message = "Hello React";
+    return (
+        <div>
+            <p>{message}</p>
+            <span>{count}</span>
+        </div>
+    );
+};
+"#
+    .unindent();
+
+    let after = r#"
+const Counter = () => {
+    const count: 5 = 5;
+    const message: Hello React = "Hello React";
+    return (
+        <div>
+            <p>{message: Hello React}</p>
+            <span>{count}</span>
+        </div>
+    );
+};
+"#
+    .unindent();
+
+    test_inline_values_util(
+        &variables,
+        &[],
+        &before,
+        &after,
+        None,
+        tsx_lang(),
+        executor,
+        cx,
+    )
+    .await;
+}
+
+#[gpui::test]
+async fn test_javascript_arrow_functions(executor: BackgroundExecutor, cx: &mut TestAppContext) {
+    let variables = [("x", "42"), ("result", "84")];
+
+    let before = r#"
+const double = (x) => {
+    const result = x * 2;
+    return result;
+};
+"#
+    .unindent();
+
+    let after = r#"
+const double = (x) => {
+    const result: 84 = x: 42 * 2;
+    return result: 84;
+};
+"#
+    .unindent();
+
+    test_inline_values_util(
+        &variables,
+        &[],
+        &before,
+        &after,
+        None,
+        javascript_lang(),
+        executor,
+        cx,
+    )
+    .await;
+}
+
+#[gpui::test]
+async fn test_typescript_for_in_loop(executor: BackgroundExecutor, cx: &mut TestAppContext) {
+    let variables = [("key", "name"), ("obj", "{name: 'test'}")];
+
+    let before = r#"
+function iterate() {
+    const obj = {name: 'test'};
+    for (const key in obj) {
+        console.log(key);
+    }
+}
+"#
+    .unindent();
+
+    let after = r#"
+function iterate() {
+    const obj: {name: 'test'} = {name: 'test'};
+    for (const key: name in obj) {
+        console.log(key);
+    }
+}
+"#
+    .unindent();
+
+    test_inline_values_util(
+        &variables,
+        &[],
+        &before,
+        &after,
+        None,
+        typescript_lang(),
         executor,
         cx,
     )

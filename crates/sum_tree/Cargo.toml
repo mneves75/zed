@@ -2,8 +2,9 @@
 name = "sum_tree"
 version = "0.1.0"
 edition.workspace = true
-publish.workspace = true
+publish = false
 license = "Apache-2.0"
+description = "A sum tree data structure, a concurrency-friendly B-tree"
 
 [lints]
 workspace = true
@@ -13,12 +14,15 @@ path = "src/sum_tree.rs"
 doctest = false
 
 [dependencies]
-arrayvec = "0.7.1"
+heapless.workspace = true
 rayon.workspace = true
-log.workspace = true
-workspace-hack.workspace = true
+proptest = { workspace = true, optional = true }
 
 [dev-dependencies]
-ctor.workspace = true
+log.workspace = true
+env_logger.workspace = true
 rand.workspace = true
-zlog.workspace = true
+proptest.workspace = true
+
+[features]
+test-support = ["proptest"]

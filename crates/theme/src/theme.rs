@@ -8,6 +8,8 @@
 //!
 //! A theme is a collection of colors used to build a consistent appearance for UI components across the application.
 
+mod buffer_line_height;
+mod color_space;
 mod default_colors;
 mod fallback_themes;
 mod font_family_cache;
@@ -16,39 +18,65 @@ mod icon_theme_schema;
 mod registry;
 mod scale;
 mod schema;
-mod settings;
 mod styles;
+mod theme_settings_provider;
+mod ui_density;
 
-use std::path::Path;
 use std::sync::Arc;
 
-use ::settings::Settings;
-use ::settings::SettingsStore;
-use anyhow::Result;
-use fallback_themes::apply_status_color_defaults;
-use fs::Fs;
+use gpui::BorrowAppContext;
+use gpui::Global;
 use gpui::{
-    App, AssetSource, HighlightStyle, Hsla, Pixels, Refineable, SharedString, WindowAppearance,
+    App, AssetSource, Hsla, Pixels, SharedString, Styled, Tiling, WindowAppearance,
     WindowBackgroundAppearance, px,
 };
 use serde::Deserialize;
-use uuid::Uuid;
 
+pub use crate::buffer_line_height::*;
+pub use crate::color_space::*;
 pub use crate::default_colors::*;
-use crate::fallback_themes::apply_theme_color_defaults;
+pub use crate::fallback_themes::{apply_status_color_defaults, apply_theme_color_defaults};
 pub use crate::font_family_cache::*;
 pub use crate::icon_theme::*;
 pub use crate::icon_theme_schema::*;
 pub use crate::registry::*;
 pub use crate::scale::*;
 pub use crate::schema::*;
-pub use crate::settings::*;
 pub use crate::styles::*;
+pub use crate::theme_settings_provider::*;
+pub use crate::ui_density::*;
+
+/// The name of the default dark theme.
+pub const DEFAULT_DARK_THEME: &str = "One Dark";
 
 /// Defines window border radius for platforms that use client side decorations.
 pub const CLIENT_SIDE_DECORATION_ROUNDING: Pixels = px(10.0);
 /// Defines window shadow size for platforms that use client side decorations.
 pub const CLIENT_SIDE_DECORATION_SHADOW: Pixels = px(10.0);
+/// Defines window border width for platforms that use client side decorations.
+pub const CLIENT_SIDE_DECORATION_BORDER: Pixels = px(1.0);
+
+/// Styling helpers for elements that follow client-side window decorations.
+pub trait ClientDecorationsExt: Styled {
+    /// Rounds each corner whose two adjacent edges are both untiled.
+    fn rounded_client_corners(mut self, tiling: Tiling) -> Self {
+        if !tiling.top && !tiling.left {
+            self = self.rounded_tl(CLIENT_SIDE_DECORATION_ROUNDING);
+        }
+        if !tiling.top && !tiling.right {
+            self = self.rounded_tr(CLIENT_SIDE_DECORATION_ROUNDING);
+        }
+        if !tiling.bottom && !tiling.left {
+            self = self.rounded_bl(CLIENT_SIDE_DECORATION_ROUNDING);
+        }
+        if !tiling.bottom && !tiling.right {
+            self = self.rounded_br(CLIENT_SIDE_DECORATION_ROUNDING);
+        }
+        self
+    }
+}
+
+impl<T: Styled> ClientDecorationsExt for T {}
 
 /// The appearance of the theme.
 #[derive(Debug, PartialEq, Clone, Copy, Deserialize)]
@@ -89,38 +117,31 @@ pub enum LoadThemes {
     All(Box<dyn AssetSource>),
 }
 
-/// Initialize the theme system.
+/// Initialize the theme system with default themes.
+///
+/// This sets up the [`ThemeRegistry`], [`FontFamilyCache`], [`SystemAppearance`],
+/// and [`GlobalTheme`] with the default dark theme. It does NOT load bundled
+/// themes from JSON or integrate with settings — use `theme_settings::init` for that.
 pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
-    let (assets, load_user_themes) = match themes_to_load {
-        LoadThemes::JustBase => (Box::new(()) as Box<dyn AssetSource>, false),
-        LoadThemes::All(assets) => (assets, true),
+    SystemAppearance::init(cx);
+    let assets = match themes_to_load {
+        LoadThemes::JustBase => Box::new(()) as Box<dyn AssetSource>,
+        LoadThemes::All(assets) => assets,
     };
     ThemeRegistry::set_global(assets, cx);
-
-    if load_user_themes {
-        ThemeRegistry::global(cx).load_bundled_themes();
-    }
-
-    ThemeSettings::register(cx);
     FontFamilyCache::init_global(cx);
 
-    let mut prev_buffer_font_size_settings =
-        ThemeSettings::get_global(cx).buffer_font_size_settings();
-    let mut prev_ui_font_size_settings = ThemeSettings::get_global(cx).ui_font_size_settings();
-    cx.observe_global::<SettingsStore>(move |cx| {
-        let buffer_font_size_settings = ThemeSettings::get_global(cx).buffer_font_size_settings();
-        if buffer_font_size_settings != prev_buffer_font_size_settings {
-            prev_buffer_font_size_settings = buffer_font_size_settings;
-            reset_buffer_font_size(cx);
-        }
-
-        let ui_font_size_settings = ThemeSettings::get_global(cx).ui_font_size_settings();
-        if ui_font_size_settings != prev_ui_font_size_settings {
-            prev_ui_font_size_settings = ui_font_size_settings;
-            reset_ui_font_size(cx);
-        }
-    })
-    .detach();
+    let themes = ThemeRegistry::default_global(cx);
+    let theme = themes.get(DEFAULT_DARK_THEME).unwrap_or_else(|_| {
+        themes
+            .list()
+            .into_iter()
+            .next()
+            .map(|m| themes.get(&m.name).unwrap())
+            .unwrap()
+    });
+    let icon_theme = themes.default_icon_theme().unwrap();
+    cx.set_global(GlobalTheme { theme, icon_theme });
 }
 
 /// Implementing this trait allows accessing the active theme.
@@ -131,7 +152,62 @@ pub trait ActiveTheme {
 
 impl ActiveTheme for App {
     fn theme(&self) -> &Arc<Theme> {
-        &ThemeSettings::get_global(self).active_theme
+        GlobalTheme::theme(self)
+    }
+}
+
+/// The appearance of the system.
+#[derive(Debug, Clone, Copy)]
+pub struct SystemAppearance(pub Appearance);
+
+impl std::ops::Deref for SystemAppearance {
+    type Target = Appearance;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Default for SystemAppearance {
+    fn default() -> Self {
+        Self(Appearance::Dark)
+    }
+}
+
+#[derive(Default)]
+struct GlobalSystemAppearance(SystemAppearance);
+
+impl std::ops::DerefMut for GlobalSystemAppearance {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl std::ops::Deref for GlobalSystemAppearance {
+    type Target = SystemAppearance;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Global for GlobalSystemAppearance {}
+
+impl SystemAppearance {
+    /// Initializes the [`SystemAppearance`] for the application.
+    pub fn init(cx: &mut App) {
+        *cx.default_global::<GlobalSystemAppearance>() =
+            GlobalSystemAppearance(SystemAppearance(cx.window_appearance().into()));
+    }
+
+    /// Returns the global [`SystemAppearance`].
+    pub fn global(cx: &App) -> Self {
+        cx.global::<GlobalSystemAppearance>().0
+    }
+
+    /// Returns a mutable reference to the global [`SystemAppearance`].
+    pub fn global_mut(cx: &mut App) -> &mut Self {
+        cx.global_mut::<GlobalSystemAppearance>()
     }
 }
 
@@ -154,117 +230,6 @@ pub struct ThemeFamily {
     /// The color scales used by the themes in the family.
     /// Note: This will be removed in the future.
     pub scales: ColorScales,
-}
-
-impl ThemeFamily {
-    // This is on ThemeFamily because we will have variables here we will need
-    // in the future to resolve @references.
-    /// Refines ThemeContent into a theme, merging it's contents with the base theme.
-    pub fn refine_theme(&self, theme: &ThemeContent) -> Theme {
-        let appearance = match theme.appearance {
-            AppearanceContent::Light => Appearance::Light,
-            AppearanceContent::Dark => Appearance::Dark,
-        };
-
-        let mut refined_status_colors = match theme.appearance {
-            AppearanceContent::Light => StatusColors::light(),
-            AppearanceContent::Dark => StatusColors::dark(),
-        };
-        let mut status_colors_refinement = theme.style.status_colors_refinement();
-        apply_status_color_defaults(&mut status_colors_refinement);
-        refined_status_colors.refine(&status_colors_refinement);
-
-        let mut refined_player_colors = match theme.appearance {
-            AppearanceContent::Light => PlayerColors::light(),
-            AppearanceContent::Dark => PlayerColors::dark(),
-        };
-        refined_player_colors.merge(&theme.style.players);
-
-        let mut refined_theme_colors = match theme.appearance {
-            AppearanceContent::Light => ThemeColors::light(),
-            AppearanceContent::Dark => ThemeColors::dark(),
-        };
-        let mut theme_colors_refinement = theme.style.theme_colors_refinement();
-        apply_theme_color_defaults(&mut theme_colors_refinement, &refined_player_colors);
-        refined_theme_colors.refine(&theme_colors_refinement);
-
-        let mut refined_accent_colors = match theme.appearance {
-            AppearanceContent::Light => AccentColors::light(),
-            AppearanceContent::Dark => AccentColors::dark(),
-        };
-        refined_accent_colors.merge(&theme.style.accents);
-
-        let syntax_highlights = theme
-            .style
-            .syntax
-            .iter()
-            .map(|(syntax_token, highlight)| {
-                (
-                    syntax_token.clone(),
-                    HighlightStyle {
-                        color: highlight
-                            .color
-                            .as_ref()
-                            .and_then(|color| try_parse_color(color).ok()),
-                        background_color: highlight
-                            .background_color
-                            .as_ref()
-                            .and_then(|color| try_parse_color(color).ok()),
-                        font_style: highlight.font_style.map(Into::into),
-                        font_weight: highlight.font_weight.map(Into::into),
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect::<Vec<_>>();
-        let syntax_theme = SyntaxTheme::merge(Arc::new(SyntaxTheme::default()), syntax_highlights);
-
-        let window_background_appearance = theme
-            .style
-            .window_background_appearance
-            .map(Into::into)
-            .unwrap_or_default();
-
-        Theme {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: theme.name.clone().into(),
-            appearance,
-            styles: ThemeStyles {
-                system: SystemColors::default(),
-                window_background_appearance,
-                accents: refined_accent_colors,
-                colors: refined_theme_colors,
-                status: refined_status_colors,
-                player: refined_player_colors,
-                syntax: syntax_theme,
-            },
-        }
-    }
-}
-
-/// Refines a [ThemeFamilyContent] and it's [ThemeContent]s into a [ThemeFamily].
-pub fn refine_theme_family(theme_family_content: ThemeFamilyContent) -> ThemeFamily {
-    let id = Uuid::new_v4().to_string();
-    let name = theme_family_content.name.clone();
-    let author = theme_family_content.author.clone();
-
-    let mut theme_family = ThemeFamily {
-        id: id.clone(),
-        name: name.clone().into(),
-        author: author.clone().into(),
-        themes: vec![],
-        scales: default_color_scales(),
-    };
-
-    let refined_themes = theme_family_content
-        .themes
-        .iter()
-        .map(|theme_content| theme_family.refine_theme(theme_content))
-        .collect();
-
-    theme_family.themes = refined_themes;
-
-    theme_family
 }
 
 /// A theme is the primary mechanism for defining the appearance of the UI.
@@ -317,12 +282,6 @@ impl Theme {
         &self.styles.status
     }
 
-    /// Returns the color for the syntax node with the given name.
-    #[inline(always)]
-    pub fn syntax_color(&self, name: &str) -> Hsla {
-        self.syntax().color(name)
-    }
-
     /// Returns the [`Appearance`] for the theme.
     #[inline(always)]
     pub fn appearance(&self) -> Appearance {
@@ -352,35 +311,43 @@ impl Theme {
     }
 }
 
-/// Asynchronously reads the user theme from the specified path.
-pub async fn read_user_theme(theme_path: &Path, fs: Arc<dyn Fs>) -> Result<ThemeFamilyContent> {
-    let reader = fs.open_sync(theme_path).await?;
-    let theme_family: ThemeFamilyContent = serde_json_lenient::from_reader(reader)?;
-
-    for theme in &theme_family.themes {
-        if theme
-            .style
-            .colors
-            .deprecated_scrollbar_thumb_background
-            .is_some()
-        {
-            log::warn!(
-                r#"Theme "{theme_name}" is using a deprecated style property: scrollbar_thumb.background. Use `scrollbar.thumb.background` instead."#,
-                theme_name = theme.name
-            )
-        }
-    }
-
-    Ok(theme_family)
-}
-
-/// Asynchronously reads the icon theme from the specified path.
-pub async fn read_icon_theme(
-    icon_theme_path: &Path,
-    fs: Arc<dyn Fs>,
-) -> Result<IconThemeFamilyContent> {
-    let reader = fs.open_sync(icon_theme_path).await?;
-    let icon_theme_family: IconThemeFamilyContent = serde_json_lenient::from_reader(reader)?;
+/// Deserializes an icon theme from the given bytes.
+pub fn deserialize_icon_theme(bytes: &[u8]) -> anyhow::Result<IconThemeFamilyContent> {
+    let icon_theme_family: IconThemeFamilyContent = serde_json_lenient::from_slice(bytes)?;
 
     Ok(icon_theme_family)
+}
+
+/// The active theme.
+pub struct GlobalTheme {
+    theme: Arc<Theme>,
+    icon_theme: Arc<IconTheme>,
+}
+impl Global for GlobalTheme {}
+
+impl GlobalTheme {
+    /// Creates a new [`GlobalTheme`] with the given theme and icon theme.
+    pub fn new(theme: Arc<Theme>, icon_theme: Arc<IconTheme>) -> Self {
+        Self { theme, icon_theme }
+    }
+
+    /// Updates the active theme.
+    pub fn update_theme(cx: &mut App, theme: Arc<Theme>) {
+        cx.update_global::<Self, _>(|this, _| this.theme = theme);
+    }
+
+    /// Updates the active icon theme.
+    pub fn update_icon_theme(cx: &mut App, icon_theme: Arc<IconTheme>) {
+        cx.update_global::<Self, _>(|this, _| this.icon_theme = icon_theme);
+    }
+
+    /// Returns the active theme.
+    pub fn theme(cx: &App) -> &Arc<Theme> {
+        &cx.global::<Self>().theme
+    }
+
+    /// Returns the active icon theme.
+    pub fn icon_theme(cx: &App) -> &Arc<IconTheme> {
+        &cx.global::<Self>().icon_theme
+    }
 }

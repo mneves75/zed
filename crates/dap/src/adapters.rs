@@ -6,8 +6,9 @@ use collections::HashMap;
 pub use dap_types::{StartDebuggingRequestArguments, StartDebuggingRequestArgumentsRequest};
 use fs::Fs;
 use futures::io::BufReader;
+pub use github_releases::latest_github_release;
 use gpui::{AsyncApp, SharedString};
-pub use http_client::{HttpClient, github::latest_github_release};
+pub use http_client::HttpClient;
 use language::{LanguageName, LanguageToolchainStore};
 use node_runtime::NodeRuntime;
 use schemars::JsonSchema;
@@ -18,21 +19,13 @@ use std::{
     borrow::Borrow,
     ffi::OsStr,
     fmt::Debug,
-    net::Ipv4Addr,
+    net::IpAddr,
     ops::Deref,
     path::{Path, PathBuf},
     sync::Arc,
 };
 use task::{DebugScenario, TcpArgumentsTemplate, ZedDebugConfig};
-use util::archive::extract_zip;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DapStatus {
-    None,
-    CheckingForUpdate,
-    Downloading,
-    Failed { error: String },
-}
+use util::{archive::extract_zip, rel_path::RelPath};
 
 #[async_trait]
 pub trait DapDelegate: Send + Sync + 'static {
@@ -44,8 +37,9 @@ pub trait DapDelegate: Send + Sync + 'static {
     fn fs(&self) -> Arc<dyn Fs>;
     fn output_to_console(&self, msg: String);
     async fn which(&self, command: &OsStr) -> Option<PathBuf>;
-    async fn read_text_file(&self, path: PathBuf) -> Result<String>;
+    async fn read_text_file(&self, path: &RelPath) -> Result<String>;
     async fn shell_env(&self) -> collections::HashMap<String, String>;
+    fn is_headless(&self) -> bool;
 }
 
 #[derive(
@@ -105,9 +99,18 @@ impl<'a> From<&'a str> for DebugAdapterName {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TcpArguments {
-    pub host: Ipv4Addr,
+    pub host: IpAddr,
     pub port: u16,
     pub timeout: Option<u64>,
+    // Child sessions need a fresh proxy connection without restarting the adapter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdio_proxy: Option<StdioProxy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StdioProxy {
+    pub command: String,
+    pub arguments: Vec<String>,
 }
 
 impl TcpArguments {
@@ -117,6 +120,7 @@ impl TcpArguments {
             host: host.host.context("missing host")?,
             port: host.port.context("missing port")?,
             timeout: host.timeout,
+            stdio_proxy: None,
         })
     }
 
@@ -238,7 +242,7 @@ impl DebugAdapterBinary {
             cwd: self
                 .cwd
                 .as_ref()
-                .map(|cwd| cwd.to_string_lossy().to_string()),
+                .map(|cwd| cwd.to_string_lossy().into_owned()),
             connection: self.connection.as_ref().map(|c| c.to_proto()),
             launch_type: match self.request_args.request {
                 StartDebuggingRequestArgumentsRequest::Launch => {
@@ -265,11 +269,6 @@ pub enum DownloadedFileType {
     Zip,
 }
 
-pub struct GithubRepo {
-    pub repo_name: String,
-    pub repo_owner: String,
-}
-
 pub async fn download_adapter_from_github(
     adapter_name: DebugAdapterName,
     github_version: AdapterVersion,
@@ -285,7 +284,7 @@ pub async fn download_adapter_from_github(
     }
 
     if !adapter_path.exists() {
-        fs.create_dir(&adapter_path.as_path())
+        fs.create_dir(adapter_path.as_path())
             .await
             .context("Failed creating adapter path")?;
     }
@@ -293,7 +292,7 @@ pub async fn download_adapter_from_github(
     log::debug!(
         "Downloading adapter {} from {}",
         adapter_name,
-        &github_version.url,
+        github_version.url,
     );
     delegate.output_to_console(format!("Downloading from {}...", github_version.url));
 
@@ -305,7 +304,7 @@ pub async fn download_adapter_from_github(
     anyhow::ensure!(
         response.status().is_success(),
         "download failed with status {}",
-        response.status().to_string()
+        response.status()
     );
 
     delegate.output_to_console("Download complete".to_owned());
@@ -323,6 +322,7 @@ pub async fn download_adapter_from_github(
             extract_zip(&version_path, file)
                 .await
                 // we cannot check the status as some adapter include files with names that trigger `Illegal byte sequence`
+                .inspect_err(|e| log::warn!("ZIP extraction error: {}. Ignoring...", e))
                 .ok();
 
             util::fs::remove_matching(&adapter_path, |entry| {
@@ -355,6 +355,7 @@ pub trait DebugAdapter: 'static + Send + Sync {
         config: &DebugTaskDefinition,
         user_installed_path: Option<PathBuf>,
         user_args: Option<Vec<String>>,
+        user_env: Option<HashMap<String, String>>,
         cx: &mut AsyncApp,
     ) -> Result<DebugAdapterBinary>;
 
@@ -392,6 +393,10 @@ pub trait DebugAdapter: 'static + Send + Sync {
     fn prefer_thread_name(&self) -> bool {
         false
     }
+
+    fn keep_session_on_last_child_exit(&self, _config: &serde_json::Value) -> bool {
+        false
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -415,6 +420,10 @@ impl DebugAdapter for FakeAdapter {
 
     fn dap_schema(&self) -> serde_json::Value {
         serde_json::Value::Null
+    }
+
+    fn keep_session_on_last_child_exit(&self, config: &serde_json::Value) -> bool {
+        config.get("keepSessionOnLastChildExit") == Some(&serde_json::Value::Bool(true))
     }
 
     async fn request_kind(
@@ -454,6 +463,7 @@ impl DebugAdapter for FakeAdapter {
         task_definition: &DebugTaskDefinition,
         _: Option<PathBuf>,
         _: Option<Vec<String>>,
+        env: Option<HashMap<String, String>>,
         _: &mut AsyncApp,
     ) -> Result<DebugAdapterBinary> {
         let connection = task_definition
@@ -463,13 +473,18 @@ impl DebugAdapter for FakeAdapter {
                 host: connection.host(),
                 port: connection.port.unwrap_or(17),
                 timeout: connection.timeout,
+                stdio_proxy: None,
             });
         Ok(DebugAdapterBinary {
             command: Some("command".into()),
             arguments: vec![],
             connection,
-            envs: HashMap::default(),
-            cwd: None,
+            envs: env.unwrap_or_default(),
+            cwd: task_definition
+                .config
+                .get("cwd")
+                .and_then(|cwd| cwd.as_str())
+                .map(PathBuf::from),
             request_args: StartDebuggingRequestArguments {
                 request: self.request_kind(&task_definition.config).await?,
                 configuration: task_definition.config.clone(),

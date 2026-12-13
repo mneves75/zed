@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
-use editor::{Editor, EditorEvent};
 use gpui::{App, Entity, FocusHandle, Focusable, prelude::*};
-use ui::prelude::*;
+use ui::{prelude::*, utils::RetainedFocusExt as _};
+use ui_input::{ErasedEditor, ErasedEditorEvent};
 
 /// The head of a [`Picker`](crate::Picker).
 pub(crate) enum Head {
     /// Picker has an editor that allows the user to filter the list.
-    Editor(Entity<Editor>),
+    Editor(Arc<dyn ErasedEditor>),
 
     /// Picker has no head, it's just a list of items.
     Empty(Entity<EmptyHead>),
@@ -16,17 +16,33 @@ pub(crate) enum Head {
 impl Head {
     pub fn editor<V: 'static>(
         placeholder_text: Arc<str>,
-        edit_handler: impl FnMut(&mut V, &Entity<Editor>, &EditorEvent, &mut Window, &mut Context<V>)
-        + 'static,
+        edit_handler: impl FnMut(&mut V, &ErasedEditorEvent, &mut Window, &mut Context<V>) + 'static,
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> Self {
-        let editor = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text(placeholder_text, cx);
-            editor
-        });
-        cx.subscribe_in(&editor, window, edit_handler).detach();
+        let editor = (ui_input::ERASED_EDITOR_FACTORY.get().unwrap())(window, cx);
+        Self::with_editor(editor, placeholder_text, edit_handler, window, cx)
+    }
+
+    pub fn with_editor<V: 'static>(
+        editor: Arc<dyn ErasedEditor>,
+        placeholder_text: Arc<str>,
+        mut edit_handler: impl FnMut(&mut V, &ErasedEditorEvent, &mut Window, &mut Context<V>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> Self {
+        editor.set_placeholder_text(placeholder_text.as_ref(), window, cx);
+        let this = cx.weak_entity();
+        editor
+            .subscribe(
+                Box::new(move |event, window, cx| {
+                    this.update(cx, |this, cx| (edit_handler)(this, &event, window, cx))
+                        .ok();
+                }),
+                window,
+                cx,
+            )
+            .detach();
         Self::Editor(editor)
     }
 
@@ -49,9 +65,8 @@ pub(crate) struct EmptyHead {
 
 impl EmptyHead {
     fn new(cx: &mut Context<Self>) -> Self {
-        Self {
-            focus_handle: cx.focus_handle(),
-        }
+        let focus_handle = cx.retained_focus_handle();
+        Self { focus_handle }
     }
 }
 

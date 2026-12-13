@@ -1,305 +1,36 @@
 use std::rc::Rc;
 
-use gpui::{AnyView, ClickEvent};
+use gpui::{AnyView, ClickEvent, relative};
 
-use crate::{ButtonLike, ButtonLikeRounding, ElevationIndex, TintColor, Tooltip, prelude::*};
+use crate::{ButtonLike, ButtonLikeRounding, TintColor, Tooltip, prelude::*};
 
 /// The position of a [`ToggleButton`] within a group of buttons.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum ToggleButtonPosition {
-    /// The toggle button is first in the group.
-    First,
-
-    /// The toggle button is in the middle of the group (i.e., it is not the first or last toggle button).
-    Middle,
-
-    /// The toggle button is last in the group.
-    Last,
+pub struct ToggleButtonPosition {
+    /// The toggle button is one of the leftmost of the group.
+    leftmost: bool,
+    /// The toggle button is one of the rightmost of the group.
+    rightmost: bool,
+    /// The toggle button is one of the topmost of the group.
+    topmost: bool,
+    /// The toggle button is one of the bottommost of the group.
+    bottommost: bool,
 }
 
-#[derive(IntoElement, RegisterComponent)]
-pub struct ToggleButton {
-    base: ButtonLike,
-    position_in_group: Option<ToggleButtonPosition>,
-    label: SharedString,
-    label_color: Option<Color>,
-}
-
-impl ToggleButton {
-    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
-        Self {
-            base: ButtonLike::new(id),
-            position_in_group: None,
-            label: label.into(),
-            label_color: None,
+impl ToggleButtonPosition {
+    pub(crate) fn to_rounding(self) -> ButtonLikeRounding {
+        ButtonLikeRounding {
+            top_left: self.topmost && self.leftmost,
+            top_right: self.topmost && self.rightmost,
+            bottom_right: self.bottommost && self.rightmost,
+            bottom_left: self.bottommost && self.leftmost,
         }
-    }
-
-    pub fn color(mut self, label_color: impl Into<Option<Color>>) -> Self {
-        self.label_color = label_color.into();
-        self
-    }
-
-    pub fn position_in_group(mut self, position: ToggleButtonPosition) -> Self {
-        self.position_in_group = Some(position);
-        self
-    }
-
-    pub fn first(self) -> Self {
-        self.position_in_group(ToggleButtonPosition::First)
-    }
-
-    pub fn middle(self) -> Self {
-        self.position_in_group(ToggleButtonPosition::Middle)
-    }
-
-    pub fn last(self) -> Self {
-        self.position_in_group(ToggleButtonPosition::Last)
-    }
-}
-
-impl Toggleable for ToggleButton {
-    fn toggle_state(mut self, selected: bool) -> Self {
-        self.base = self.base.toggle_state(selected);
-        self
-    }
-}
-
-impl SelectableButton for ToggleButton {
-    fn selected_style(mut self, style: ButtonStyle) -> Self {
-        self.base.selected_style = Some(style);
-        self
-    }
-}
-
-impl FixedWidth for ToggleButton {
-    fn width(mut self, width: DefiniteLength) -> Self {
-        self.base.width = Some(width);
-        self
-    }
-
-    fn full_width(mut self) -> Self {
-        self.base.width = Some(relative(1.));
-        self
-    }
-}
-
-impl Disableable for ToggleButton {
-    fn disabled(mut self, disabled: bool) -> Self {
-        self.base = self.base.disabled(disabled);
-        self
-    }
-}
-
-impl Clickable for ToggleButton {
-    fn on_click(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
-        self.base = self.base.on_click(handler);
-        self
-    }
-
-    fn cursor_style(mut self, cursor_style: gpui::CursorStyle) -> Self {
-        self.base = self.base.cursor_style(cursor_style);
-        self
-    }
-}
-
-impl ButtonCommon for ToggleButton {
-    fn id(&self) -> &ElementId {
-        self.base.id()
-    }
-
-    fn style(mut self, style: ButtonStyle) -> Self {
-        self.base = self.base.style(style);
-        self
-    }
-
-    fn size(mut self, size: ButtonSize) -> Self {
-        self.base = self.base.size(size);
-        self
-    }
-
-    fn tooltip(mut self, tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
-        self.base = self.base.tooltip(tooltip);
-        self
-    }
-
-    fn tab_index(mut self, tab_index: impl Into<isize>) -> Self {
-        self.base = self.base.tab_index(tab_index);
-        self
-    }
-
-    fn layer(mut self, elevation: ElevationIndex) -> Self {
-        self.base = self.base.layer(elevation);
-        self
-    }
-}
-
-impl RenderOnce for ToggleButton {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let is_disabled = self.base.disabled;
-        let is_selected = self.base.selected;
-
-        let label_color = if is_disabled {
-            Color::Disabled
-        } else if is_selected {
-            Color::Selected
-        } else {
-            self.label_color.unwrap_or_default()
-        };
-
-        self.base
-            .when_some(self.position_in_group, |this, position| match position {
-                ToggleButtonPosition::First => this.rounding(ButtonLikeRounding::Left),
-                ToggleButtonPosition::Middle => this.rounding(None),
-                ToggleButtonPosition::Last => this.rounding(ButtonLikeRounding::Right),
-            })
-            .child(
-                Label::new(self.label)
-                    .color(label_color)
-                    .line_height_style(LineHeightStyle::UiLabel),
-            )
-    }
-}
-
-impl Component for ToggleButton {
-    fn scope() -> ComponentScope {
-        ComponentScope::Input
-    }
-
-    fn sort_name() -> &'static str {
-        "ButtonC"
-    }
-
-    fn preview(_window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
-        Some(
-            v_flex()
-                .gap_6()
-                .children(vec![
-                    example_group_with_title(
-                        "Button Styles",
-                        vec![
-                            single_example(
-                                "Off",
-                                ToggleButton::new("off", "Off")
-                                    .layer(ElevationIndex::Background)
-                                    .style(ButtonStyle::Filled)
-                                    .into_any_element(),
-                            ),
-                            single_example(
-                                "On",
-                                ToggleButton::new("on", "On")
-                                    .layer(ElevationIndex::Background)
-                                    .toggle_state(true)
-                                    .style(ButtonStyle::Filled)
-                                    .into_any_element(),
-                            ),
-                            single_example(
-                                "Off – Disabled",
-                                ToggleButton::new("disabled_off", "Disabled Off")
-                                    .layer(ElevationIndex::Background)
-                                    .disabled(true)
-                                    .style(ButtonStyle::Filled)
-                                    .into_any_element(),
-                            ),
-                            single_example(
-                                "On – Disabled",
-                                ToggleButton::new("disabled_on", "Disabled On")
-                                    .layer(ElevationIndex::Background)
-                                    .disabled(true)
-                                    .toggle_state(true)
-                                    .style(ButtonStyle::Filled)
-                                    .into_any_element(),
-                            ),
-                        ],
-                    ),
-                    example_group_with_title(
-                        "Button Group",
-                        vec![
-                            single_example(
-                                "Three Buttons",
-                                h_flex()
-                                    .child(
-                                        ToggleButton::new("three_btn_first", "First")
-                                            .layer(ElevationIndex::Background)
-                                            .style(ButtonStyle::Filled)
-                                            .first()
-                                            .into_any_element(),
-                                    )
-                                    .child(
-                                        ToggleButton::new("three_btn_middle", "Middle")
-                                            .layer(ElevationIndex::Background)
-                                            .style(ButtonStyle::Filled)
-                                            .middle()
-                                            .toggle_state(true)
-                                            .into_any_element(),
-                                    )
-                                    .child(
-                                        ToggleButton::new("three_btn_last", "Last")
-                                            .layer(ElevationIndex::Background)
-                                            .style(ButtonStyle::Filled)
-                                            .last()
-                                            .into_any_element(),
-                                    )
-                                    .into_any_element(),
-                            ),
-                            single_example(
-                                "Two Buttons",
-                                h_flex()
-                                    .child(
-                                        ToggleButton::new("two_btn_first", "First")
-                                            .layer(ElevationIndex::Background)
-                                            .style(ButtonStyle::Filled)
-                                            .first()
-                                            .into_any_element(),
-                                    )
-                                    .child(
-                                        ToggleButton::new("two_btn_last", "Last")
-                                            .layer(ElevationIndex::Background)
-                                            .style(ButtonStyle::Filled)
-                                            .last()
-                                            .into_any_element(),
-                                    )
-                                    .into_any_element(),
-                            ),
-                        ],
-                    ),
-                    example_group_with_title(
-                        "Alternate Sizes",
-                        vec![
-                            single_example(
-                                "None",
-                                ToggleButton::new("none", "None")
-                                    .layer(ElevationIndex::Background)
-                                    .style(ButtonStyle::Filled)
-                                    .size(ButtonSize::None)
-                                    .into_any_element(),
-                            ),
-                            single_example(
-                                "Compact",
-                                ToggleButton::new("compact", "Compact")
-                                    .layer(ElevationIndex::Background)
-                                    .style(ButtonStyle::Filled)
-                                    .size(ButtonSize::Compact)
-                                    .into_any_element(),
-                            ),
-                            single_example(
-                                "Large",
-                                ToggleButton::new("large", "Large")
-                                    .layer(ElevationIndex::Background)
-                                    .style(ButtonStyle::Filled)
-                                    .size(ButtonSize::Large)
-                                    .into_any_element(),
-                            ),
-                        ],
-                    ),
-                ])
-                .into_any_element(),
-        )
     }
 }
 
 pub struct ButtonConfiguration {
-    label: SharedString,
+    label: Option<SharedString>,
+    aria_label: Option<SharedString>,
     icon: Option<IconName>,
     on_click: Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
     selected: bool,
@@ -350,7 +81,8 @@ impl private::ToggleButtonStyle for ToggleButtonSimple {}
 impl ButtonBuilder for ToggleButtonSimple {
     fn into_configuration(self) -> ButtonConfiguration {
         ButtonConfiguration {
-            label: self.label,
+            label: Some(self.label),
+            aria_label: None,
             icon: None,
             on_click: self.on_click,
             selected: self.selected,
@@ -362,6 +94,7 @@ impl ButtonBuilder for ToggleButtonSimple {
 pub struct ToggleButtonWithIcon {
     label: SharedString,
     icon: IconName,
+    icon_only: bool,
     on_click: Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
     selected: bool,
     tooltip: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyView>>,
@@ -376,9 +109,22 @@ impl ToggleButtonWithIcon {
         Self {
             label: label.into(),
             icon,
+            icon_only: false,
             on_click: Box::new(on_click),
             selected: false,
             tooltip: None,
+        }
+    }
+
+    /// Creates an icon-only toggle, using `label` as its accessible name.
+    pub fn icon_only(
+        label: impl Into<SharedString>,
+        icon: IconName,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            icon_only: true,
+            ..Self::new(label, icon, on_click)
         }
     }
 
@@ -397,8 +143,14 @@ impl private::ToggleButtonStyle for ToggleButtonWithIcon {}
 
 impl ButtonBuilder for ToggleButtonWithIcon {
     fn into_configuration(self) -> ButtonConfiguration {
+        let (label, aria_label) = if self.icon_only {
+            (None, Some(self.label))
+        } else {
+            (Some(self.label), None)
+        };
         ButtonConfiguration {
-            label: self.label,
+            label,
+            aria_label,
             icon: Some(self.icon),
             on_click: self.on_click,
             selected: self.selected,
@@ -418,6 +170,8 @@ pub enum ToggleButtonGroupStyle {
 pub enum ToggleButtonGroupSize {
     Default,
     Medium,
+    Large,
+    Custom(Rems),
 }
 
 #[derive(IntoElement)]
@@ -425,23 +179,27 @@ pub struct ToggleButtonGroup<T, const COLS: usize = 3, const ROWS: usize = 1>
 where
     T: ButtonBuilder,
 {
-    group_name: &'static str,
+    group_name: SharedString,
     rows: [[T; COLS]; ROWS],
     style: ToggleButtonGroupStyle,
     size: ToggleButtonGroupSize,
-    button_width: Rems,
+    label_size: LabelSize,
+    group_width: Option<DefiniteLength>,
+    auto_width: bool,
     selected_index: usize,
     tab_index: Option<isize>,
 }
 
 impl<T: ButtonBuilder, const COLS: usize> ToggleButtonGroup<T, COLS> {
-    pub fn single_row(group_name: &'static str, buttons: [T; COLS]) -> Self {
+    pub fn single_row(group_name: impl Into<SharedString>, buttons: [T; COLS]) -> Self {
         Self {
-            group_name,
+            group_name: group_name.into(),
             rows: [buttons],
             style: ToggleButtonGroupStyle::Transparent,
             size: ToggleButtonGroupSize::Default,
-            button_width: rems_from_px(100.),
+            label_size: LabelSize::Small,
+            group_width: None,
+            auto_width: false,
             selected_index: 0,
             tab_index: None,
         }
@@ -449,13 +207,19 @@ impl<T: ButtonBuilder, const COLS: usize> ToggleButtonGroup<T, COLS> {
 }
 
 impl<T: ButtonBuilder, const COLS: usize> ToggleButtonGroup<T, COLS, 2> {
-    pub fn two_rows(group_name: &'static str, first_row: [T; COLS], second_row: [T; COLS]) -> Self {
+    pub fn two_rows(
+        group_name: impl Into<SharedString>,
+        first_row: [T; COLS],
+        second_row: [T; COLS],
+    ) -> Self {
         Self {
-            group_name,
+            group_name: group_name.into(),
             rows: [first_row, second_row],
             style: ToggleButtonGroupStyle::Transparent,
             size: ToggleButtonGroupSize::Default,
-            button_width: rems_from_px(100.),
+            label_size: LabelSize::Small,
+            group_width: None,
+            auto_width: false,
             selected_index: 0,
             tab_index: None,
         }
@@ -473,13 +237,22 @@ impl<T: ButtonBuilder, const COLS: usize, const ROWS: usize> ToggleButtonGroup<T
         self
     }
 
-    pub fn button_width(mut self, button_width: Rems) -> Self {
-        self.button_width = button_width;
+    pub fn selected_index(mut self, index: usize) -> Self {
+        self.selected_index = index;
         self
     }
 
-    pub fn selected_index(mut self, index: usize) -> Self {
-        self.selected_index = index;
+    /// Makes the button group size itself to fit the content of the buttons,
+    /// rather than filling the full width of its parent.
+    ///
+    /// Icon-only buttons use the group's button height as their width.
+    pub fn auto_width(mut self) -> Self {
+        self.auto_width = true;
+        self
+    }
+
+    pub fn label_size(mut self, label_size: LabelSize) -> Self {
+        self.label_size = label_size;
         self
     }
 
@@ -491,17 +264,48 @@ impl<T: ButtonBuilder, const COLS: usize, const ROWS: usize> ToggleButtonGroup<T
         *tab_index += (COLS * ROWS) as isize;
         self
     }
+
+    const fn button_width() -> DefiniteLength {
+        relative(1. / COLS as f32)
+    }
+}
+
+impl<T: ButtonBuilder, const COLS: usize, const ROWS: usize> FixedWidth
+    for ToggleButtonGroup<T, COLS, ROWS>
+{
+    fn width(mut self, width: impl Into<DefiniteLength>) -> Self {
+        self.group_width = Some(width.into());
+        self
+    }
+
+    fn full_width(mut self) -> Self {
+        self.group_width = Some(relative(1.));
+        self
+    }
 }
 
 impl<T: ButtonBuilder, const COLS: usize, const ROWS: usize> RenderOnce
     for ToggleButtonGroup<T, COLS, ROWS>
 {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let button_size = match self.size {
+            ToggleButtonGroupSize::Medium => ButtonSize::Medium,
+            ToggleButtonGroupSize::Large => ButtonSize::Large,
+            _ => ButtonSize::Default,
+        };
+        let custom_height = match self.size {
+            ToggleButtonGroupSize::Custom(height) => Some(height),
+            _ => None,
+        };
+        let button_height = custom_height.unwrap_or_else(|| button_size.rems());
+
         let entries =
             self.rows.into_iter().enumerate().map(|(row_index, row)| {
+                let group_name = self.group_name.clone();
                 row.into_iter().enumerate().map(move |(col_index, button)| {
                     let ButtonConfiguration {
                         label,
+                        aria_label,
                         icon,
                         on_click,
                         selected,
@@ -509,9 +313,20 @@ impl<T: ButtonBuilder, const COLS: usize, const ROWS: usize> RenderOnce
                     } = button.into_configuration();
 
                     let entry_index = row_index * COLS + col_index;
+                    let icon_only = label.is_none();
 
-                    ButtonLike::new((self.group_name, entry_index))
-                        .rounding(None)
+                    ButtonLike::new((group_name.clone(), entry_index))
+                        .when(!self.auto_width, |this| this.full_width())
+                        .when_some(aria_label, |this, label| this.aria_label(label))
+                        .rounding(Some(
+                            ToggleButtonPosition {
+                                leftmost: col_index == 0,
+                                rightmost: col_index == COLS - 1,
+                                topmost: row_index == 0,
+                                bottommost: row_index == ROWS - 1,
+                            }
+                            .to_rounding(),
+                        ))
                         .when_some(self.tab_index, |this, tab_index| {
                             this.tab_index(tab_index + entry_index as isize)
                         })
@@ -522,30 +337,36 @@ impl<T: ButtonBuilder, const COLS: usize, const ROWS: usize> RenderOnce
                         .when(self.style == ToggleButtonGroupStyle::Filled, |button| {
                             button.style(ButtonStyle::Filled)
                         })
-                        .when(self.size == ToggleButtonGroupSize::Medium, |button| {
-                            button.size(ButtonSize::Medium)
+                        .size(button_size)
+                        .when_some(custom_height, |button, height| button.height(height.into()))
+                        .when(icon_only, |button| {
+                            button
+                                .size(ButtonSize::None)
+                                .height(button_height.into())
+                                .when(self.auto_width, |button| button.width(button_height))
                         })
                         .child(
                             h_flex()
-                                .min_w(self.button_width)
-                                .gap_1p5()
-                                .px_3()
-                                .py_1()
+                                .when(!icon_only, |this| this.w_full().px_2().gap_1p5())
                                 .justify_center()
+                                .flex_none()
                                 .when_some(icon, |this, icon| {
-                                    this.py_2()
-                                        .child(Icon::new(icon).size(IconSize::XSmall).map(|this| {
+                                    this.when(!icon_only, |this| this.py_2()).child(
+                                        Icon::new(icon).size(IconSize::XSmall).map(|this| {
                                             if entry_index == self.selected_index || selected {
                                                 this.color(Color::Accent)
                                             } else {
                                                 this.color(Color::Muted)
                                             }
-                                        }))
+                                        }),
+                                    )
                                 })
-                                .child(Label::new(label).size(LabelSize::Small).when(
-                                    entry_index == self.selected_index || selected,
-                                    |this| this.color(Color::Accent),
-                                )),
+                                .when_some(label, |this, label| {
+                                    this.child(Label::new(label).size(self.label_size).when(
+                                        entry_index == self.selected_index || selected,
+                                        |this| this.color(Color::Accent),
+                                    ))
+                                }),
                         )
                         .when_some(tooltip, |this, tooltip| {
                             this.tooltip(move |window, cx| tooltip(window, cx))
@@ -561,6 +382,15 @@ impl<T: ButtonBuilder, const COLS: usize, const ROWS: usize> RenderOnce
         let is_transparent = self.style == ToggleButtonGroupStyle::Transparent;
 
         v_flex()
+            .map(|this| {
+                if let Some(width) = self.group_width {
+                    this.w(width)
+                } else if self.auto_width {
+                    this
+                } else {
+                    this.w_full()
+                }
+            })
             .rounded_md()
             .overflow_hidden()
             .map(|this| {
@@ -583,6 +413,8 @@ impl<T: ButtonBuilder, const COLS: usize, const ROWS: usize> RenderOnce
                             .when(is_outlined_or_filled && !last_item, |this| {
                                 this.border_r_1().border_color(border_color)
                             })
+                            .when(!self.auto_width, |this| this.w(Self::button_width()))
+                            .overflow_hidden()
                             .child(item)
                     }))
             }))
@@ -612,355 +444,270 @@ impl<T: ButtonBuilder, const COLS: usize, const ROWS: usize> Component
         "ButtonG"
     }
 
-    fn preview(_window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
-        Some(
-            v_flex()
-                .gap_6()
-                .children(vec![example_group_with_title(
-                    "Transparent Variant",
-                    vec![
-                        single_example(
-                            "Single Row Group",
-                            ToggleButtonGroup::single_row(
-                                "single_row_test",
-                                [
-                                    ToggleButtonSimple::new("First", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Second", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Third", |_, _, _| {}),
-                                ],
-                            )
-                            .selected_index(1)
-                            .button_width(rems_from_px(100.))
-                            .into_any_element(),
-                        ),
-                        single_example(
-                            "Single Row Group with icons",
-                            ToggleButtonGroup::single_row(
-                                "single_row_test_icon",
-                                [
-                                    ToggleButtonWithIcon::new(
-                                        "First",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Second",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Third",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                ],
-                            )
-                            .selected_index(1)
-                            .button_width(rems_from_px(100.))
-                            .into_any_element(),
-                        ),
-                        single_example(
-                            "Multiple Row Group",
-                            ToggleButtonGroup::two_rows(
-                                "multiple_row_test",
-                                [
-                                    ToggleButtonSimple::new("First", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Second", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Third", |_, _, _| {}),
-                                ],
-                                [
-                                    ToggleButtonSimple::new("Fourth", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Fifth", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Sixth", |_, _, _| {}),
-                                ],
-                            )
-                            .selected_index(3)
-                            .button_width(rems_from_px(100.))
-                            .into_any_element(),
-                        ),
-                        single_example(
-                            "Multiple Row Group with Icons",
-                            ToggleButtonGroup::two_rows(
-                                "multiple_row_test_icons",
-                                [
-                                    ToggleButtonWithIcon::new(
-                                        "First",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Second",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Third",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                ],
-                                [
-                                    ToggleButtonWithIcon::new(
-                                        "Fourth",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Fifth",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Sixth",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                ],
-                            )
-                            .selected_index(3)
-                            .button_width(rems_from_px(100.))
-                            .into_any_element(),
-                        ),
+    fn description() -> &'static str {
+        "A grouped set of toggle buttons arranged in rows and columns, \
+        where each button represents a mutually exclusive option in a segmented control."
+    }
+
+    fn preview(_window: &mut Window, _cx: &mut App) -> AnyElement {
+        v_flex()
+            .gap_6()
+            .children(vec![example_group_with_title(
+                "Transparent Variant",
+                vec![
+                    single_example(
+                        "Single Row Group",
+                        ToggleButtonGroup::single_row(
+                            "single_row_test",
+                            [
+                                ToggleButtonSimple::new("First", |_, _, _| {}),
+                                ToggleButtonSimple::new("Second", |_, _, _| {}),
+                                ToggleButtonSimple::new("Third", |_, _, _| {}),
+                            ],
+                        )
+                        .selected_index(1)
+                        .into_any_element(),
+                    ),
+                    single_example(
+                        "Single Row Group with icons",
+                        ToggleButtonGroup::single_row(
+                            "single_row_test_icon",
+                            [
+                                ToggleButtonWithIcon::new("First", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Second", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Third", IconName::AiZed, |_, _, _| {}),
+                            ],
+                        )
+                        .selected_index(1)
+                        .into_any_element(),
+                    ),
+                    single_example(
+                        "Multiple Row Group",
+                        ToggleButtonGroup::two_rows(
+                            "multiple_row_test",
+                            [
+                                ToggleButtonSimple::new("First", |_, _, _| {}),
+                                ToggleButtonSimple::new("Second", |_, _, _| {}),
+                                ToggleButtonSimple::new("Third", |_, _, _| {}),
+                            ],
+                            [
+                                ToggleButtonSimple::new("Fourth", |_, _, _| {}),
+                                ToggleButtonSimple::new("Fifth", |_, _, _| {}),
+                                ToggleButtonSimple::new("Sixth", |_, _, _| {}),
+                            ],
+                        )
+                        .selected_index(3)
+                        .into_any_element(),
+                    ),
+                    single_example(
+                        "Multiple Row Group with Icons",
+                        ToggleButtonGroup::two_rows(
+                            "multiple_row_test_icons",
+                            [
+                                ToggleButtonWithIcon::new("First", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Second", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Third", IconName::AiZed, |_, _, _| {}),
+                            ],
+                            [
+                                ToggleButtonWithIcon::new("Fourth", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Fifth", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Sixth", IconName::AiZed, |_, _, _| {}),
+                            ],
+                        )
+                        .selected_index(3)
+                        .into_any_element(),
+                    ),
+                ],
+            )])
+            .children(vec![example_group_with_title(
+                "Outlined Variant",
+                vec![
+                    single_example(
+                        "Single Row Group",
+                        ToggleButtonGroup::single_row(
+                            "single_row_test_outline",
+                            [
+                                ToggleButtonSimple::new("First", |_, _, _| {}),
+                                ToggleButtonSimple::new("Second", |_, _, _| {}),
+                                ToggleButtonSimple::new("Third", |_, _, _| {}),
+                            ],
+                        )
+                        .selected_index(1)
+                        .style(ToggleButtonGroupStyle::Outlined)
+                        .into_any_element(),
+                    ),
+                    single_example(
+                        "Icon-only group",
+                        ToggleButtonGroup::single_row(
+                            "icon_only_outlined",
+                            [
+                                ToggleButtonWithIcon::icon_only(
+                                    "All",
+                                    IconName::Menu,
+                                    |_, _, _| {},
+                                )
+                                .tooltip(Tooltip::text("Show Threads and Commits")),
+                                ToggleButtonWithIcon::icon_only(
+                                    "Threads",
+                                    IconName::Thread,
+                                    |_, _, _| {},
+                                )
+                                .tooltip(Tooltip::text("Show Only Threads")),
+                                ToggleButtonWithIcon::icon_only(
+                                    "Commits",
+                                    IconName::GitCommit,
+                                    |_, _, _| {},
+                                )
+                                .tooltip(Tooltip::text("Show Only Commits")),
+                            ],
+                        )
+                        .auto_width()
+                        .size(ToggleButtonGroupSize::Custom(rems_from_px(24_f32)))
+                        .selected_index(1)
+                        .style(ToggleButtonGroupStyle::Outlined)
+                        .into_any_element(),
+                    ),
+                    single_example(
+                        "Single Row Group with icons",
+                        ToggleButtonGroup::single_row(
+                            "single_row_test_icon_outlined",
+                            [
+                                ToggleButtonWithIcon::new("First", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Second", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Third", IconName::AiZed, |_, _, _| {}),
+                            ],
+                        )
+                        .selected_index(1)
+                        .style(ToggleButtonGroupStyle::Outlined)
+                        .into_any_element(),
+                    ),
+                    single_example(
+                        "Multiple Row Group",
+                        ToggleButtonGroup::two_rows(
+                            "multiple_row_test",
+                            [
+                                ToggleButtonSimple::new("First", |_, _, _| {}),
+                                ToggleButtonSimple::new("Second", |_, _, _| {}),
+                                ToggleButtonSimple::new("Third", |_, _, _| {}),
+                            ],
+                            [
+                                ToggleButtonSimple::new("Fourth", |_, _, _| {}),
+                                ToggleButtonSimple::new("Fifth", |_, _, _| {}),
+                                ToggleButtonSimple::new("Sixth", |_, _, _| {}),
+                            ],
+                        )
+                        .selected_index(3)
+                        .style(ToggleButtonGroupStyle::Outlined)
+                        .into_any_element(),
+                    ),
+                    single_example(
+                        "Multiple Row Group with Icons",
+                        ToggleButtonGroup::two_rows(
+                            "multiple_row_test",
+                            [
+                                ToggleButtonWithIcon::new("First", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Second", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Third", IconName::AiZed, |_, _, _| {}),
+                            ],
+                            [
+                                ToggleButtonWithIcon::new("Fourth", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Fifth", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Sixth", IconName::AiZed, |_, _, _| {}),
+                            ],
+                        )
+                        .selected_index(3)
+                        .style(ToggleButtonGroupStyle::Outlined)
+                        .into_any_element(),
+                    ),
+                ],
+            )])
+            .children(vec![example_group_with_title(
+                "Filled Variant",
+                vec![
+                    single_example(
+                        "Single Row Group",
+                        ToggleButtonGroup::single_row(
+                            "single_row_test_outline",
+                            [
+                                ToggleButtonSimple::new("First", |_, _, _| {}),
+                                ToggleButtonSimple::new("Second", |_, _, _| {}),
+                                ToggleButtonSimple::new("Third", |_, _, _| {}),
+                            ],
+                        )
+                        .selected_index(2)
+                        .style(ToggleButtonGroupStyle::Filled)
+                        .into_any_element(),
+                    ),
+                    single_example(
+                        "Single Row Group with icons",
+                        ToggleButtonGroup::single_row(
+                            "single_row_test_icon_outlined",
+                            [
+                                ToggleButtonWithIcon::new("First", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Second", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Third", IconName::AiZed, |_, _, _| {}),
+                            ],
+                        )
+                        .selected_index(1)
+                        .style(ToggleButtonGroupStyle::Filled)
+                        .into_any_element(),
+                    ),
+                    single_example(
+                        "Multiple Row Group",
+                        ToggleButtonGroup::two_rows(
+                            "multiple_row_test",
+                            [
+                                ToggleButtonSimple::new("First", |_, _, _| {}),
+                                ToggleButtonSimple::new("Second", |_, _, _| {}),
+                                ToggleButtonSimple::new("Third", |_, _, _| {}),
+                            ],
+                            [
+                                ToggleButtonSimple::new("Fourth", |_, _, _| {}),
+                                ToggleButtonSimple::new("Fifth", |_, _, _| {}),
+                                ToggleButtonSimple::new("Sixth", |_, _, _| {}),
+                            ],
+                        )
+                        .selected_index(3)
+                        .style(ToggleButtonGroupStyle::Filled)
+                        .into_any_element(),
+                    ),
+                    single_example(
+                        "Multiple Row Group with Icons",
+                        ToggleButtonGroup::two_rows(
+                            "multiple_row_test",
+                            [
+                                ToggleButtonWithIcon::new("First", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Second", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Third", IconName::AiZed, |_, _, _| {}),
+                            ],
+                            [
+                                ToggleButtonWithIcon::new("Fourth", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Fifth", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Sixth", IconName::AiZed, |_, _, _| {}),
+                            ],
+                        )
+                        .selected_index(3)
+                        .style(ToggleButtonGroupStyle::Filled)
+                        .into_any_element(),
+                    ),
+                ],
+            )])
+            .children(vec![single_example(
+                "With Tooltips",
+                ToggleButtonGroup::single_row(
+                    "with_tooltips",
+                    [
+                        ToggleButtonSimple::new("First", |_, _, _| {})
+                            .tooltip(Tooltip::text("This is a tooltip. Hello!")),
+                        ToggleButtonSimple::new("Second", |_, _, _| {})
+                            .tooltip(Tooltip::text("This is a tooltip. Hey?")),
+                        ToggleButtonSimple::new("Third", |_, _, _| {})
+                            .tooltip(Tooltip::text("This is a tooltip. Get out of here now!")),
                     ],
-                )])
-                .children(vec![example_group_with_title(
-                    "Outlined Variant",
-                    vec![
-                        single_example(
-                            "Single Row Group",
-                            ToggleButtonGroup::single_row(
-                                "single_row_test_outline",
-                                [
-                                    ToggleButtonSimple::new("First", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Second", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Third", |_, _, _| {}),
-                                ],
-                            )
-                            .selected_index(1)
-                            .style(ToggleButtonGroupStyle::Outlined)
-                            .into_any_element(),
-                        ),
-                        single_example(
-                            "Single Row Group with icons",
-                            ToggleButtonGroup::single_row(
-                                "single_row_test_icon_outlined",
-                                [
-                                    ToggleButtonWithIcon::new(
-                                        "First",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Second",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Third",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                ],
-                            )
-                            .selected_index(1)
-                            .button_width(rems_from_px(100.))
-                            .style(ToggleButtonGroupStyle::Outlined)
-                            .into_any_element(),
-                        ),
-                        single_example(
-                            "Multiple Row Group",
-                            ToggleButtonGroup::two_rows(
-                                "multiple_row_test",
-                                [
-                                    ToggleButtonSimple::new("First", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Second", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Third", |_, _, _| {}),
-                                ],
-                                [
-                                    ToggleButtonSimple::new("Fourth", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Fifth", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Sixth", |_, _, _| {}),
-                                ],
-                            )
-                            .selected_index(3)
-                            .button_width(rems_from_px(100.))
-                            .style(ToggleButtonGroupStyle::Outlined)
-                            .into_any_element(),
-                        ),
-                        single_example(
-                            "Multiple Row Group with Icons",
-                            ToggleButtonGroup::two_rows(
-                                "multiple_row_test",
-                                [
-                                    ToggleButtonWithIcon::new(
-                                        "First",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Second",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Third",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                ],
-                                [
-                                    ToggleButtonWithIcon::new(
-                                        "Fourth",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Fifth",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Sixth",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                ],
-                            )
-                            .selected_index(3)
-                            .button_width(rems_from_px(100.))
-                            .style(ToggleButtonGroupStyle::Outlined)
-                            .into_any_element(),
-                        ),
-                    ],
-                )])
-                .children(vec![example_group_with_title(
-                    "Filled Variant",
-                    vec![
-                        single_example(
-                            "Single Row Group",
-                            ToggleButtonGroup::single_row(
-                                "single_row_test_outline",
-                                [
-                                    ToggleButtonSimple::new("First", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Second", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Third", |_, _, _| {}),
-                                ],
-                            )
-                            .selected_index(2)
-                            .style(ToggleButtonGroupStyle::Filled)
-                            .into_any_element(),
-                        ),
-                        single_example(
-                            "Single Row Group with icons",
-                            ToggleButtonGroup::single_row(
-                                "single_row_test_icon_outlined",
-                                [
-                                    ToggleButtonWithIcon::new(
-                                        "First",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Second",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Third",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                ],
-                            )
-                            .selected_index(1)
-                            .button_width(rems_from_px(100.))
-                            .style(ToggleButtonGroupStyle::Filled)
-                            .into_any_element(),
-                        ),
-                        single_example(
-                            "Multiple Row Group",
-                            ToggleButtonGroup::two_rows(
-                                "multiple_row_test",
-                                [
-                                    ToggleButtonSimple::new("First", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Second", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Third", |_, _, _| {}),
-                                ],
-                                [
-                                    ToggleButtonSimple::new("Fourth", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Fifth", |_, _, _| {}),
-                                    ToggleButtonSimple::new("Sixth", |_, _, _| {}),
-                                ],
-                            )
-                            .selected_index(3)
-                            .button_width(rems_from_px(100.))
-                            .style(ToggleButtonGroupStyle::Filled)
-                            .into_any_element(),
-                        ),
-                        single_example(
-                            "Multiple Row Group with Icons",
-                            ToggleButtonGroup::two_rows(
-                                "multiple_row_test",
-                                [
-                                    ToggleButtonWithIcon::new(
-                                        "First",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Second",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Third",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                ],
-                                [
-                                    ToggleButtonWithIcon::new(
-                                        "Fourth",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Fifth",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                    ToggleButtonWithIcon::new(
-                                        "Sixth",
-                                        IconName::AiZed,
-                                        |_, _, _| {},
-                                    ),
-                                ],
-                            )
-                            .selected_index(3)
-                            .button_width(rems_from_px(100.))
-                            .style(ToggleButtonGroupStyle::Filled)
-                            .into_any_element(),
-                        ),
-                    ],
-                )])
-                .children(vec![single_example(
-                    "With Tooltips",
-                    ToggleButtonGroup::single_row(
-                        "with_tooltips",
-                        [
-                            ToggleButtonSimple::new("First", |_, _, _| {})
-                                .tooltip(Tooltip::text("This is a tooltip. Hello!")),
-                            ToggleButtonSimple::new("Second", |_, _, _| {})
-                                .tooltip(Tooltip::text("This is a tooltip. Hey?")),
-                            ToggleButtonSimple::new("Third", |_, _, _| {})
-                                .tooltip(Tooltip::text("This is a tooltip. Get out of here now!")),
-                        ],
-                    )
-                    .selected_index(1)
-                    .button_width(rems_from_px(100.))
-                    .into_any_element(),
-                )])
+                )
+                .selected_index(1)
                 .into_any_element(),
-        )
+            )])
+            .into_any_element()
     }
 }

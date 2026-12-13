@@ -9,13 +9,11 @@ use async_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValu
 use futures::StreamExt;
 use smol::io::AsyncReadExt as _;
 
-use crate::Session;
-
-use super::RunningKernel;
+use super::{KernelSession, RunningKernel};
 use anyhow::Result;
 use jupyter_websocket_client::{
     JupyterWebSocket, JupyterWebSocketReader, JupyterWebSocketWriter, KernelLaunchRequest,
-    KernelSpecsResponse, RemoteServer,
+    KernelSpecsResponse, ProtocolMode, RemoteServer,
 };
 use std::{fmt::Debug, sync::Arc};
 
@@ -95,7 +93,7 @@ pub async fn list_remote_kernelspecs(
         .kernelspecs
         .into_iter()
         .map(|(name, spec)| RemoteKernelSpecification {
-            name: name.clone(),
+            name,
             url: remote_server.base_url.clone(),
             token: remote_server.token.clone(),
             kernelspec: spec.spec,
@@ -103,7 +101,7 @@ pub async fn list_remote_kernelspecs(
         .collect::<Vec<RemoteKernelSpecification>>();
 
     anyhow::ensure!(!remote_kernelspecs.is_empty(), "No kernel specs found");
-    Ok(remote_kernelspecs.clone())
+    Ok(remote_kernelspecs)
 }
 
 impl PartialEq for RemoteKernelSpecification {
@@ -121,16 +119,17 @@ pub struct RemoteRunningKernel {
     http_client: Arc<dyn HttpClient>,
     pub working_directory: std::path::PathBuf,
     pub request_tx: mpsc::Sender<JupyterMessage>,
+    pub stdin_tx: mpsc::Sender<JupyterMessage>,
     pub execution_state: ExecutionState,
     pub kernel_info: Option<KernelInfoReply>,
     pub kernel_id: String,
 }
 
 impl RemoteRunningKernel {
-    pub fn new(
+    pub fn new<S: KernelSession + 'static>(
         kernelspec: RemoteKernelSpecification,
         working_directory: std::path::PathBuf,
-        session: Entity<Session>,
+        session: Entity<S>,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Box<dyn RunningKernel>>> {
@@ -174,8 +173,10 @@ impl RemoteRunningKernel {
 
             let (ws_stream, _response) = response?;
 
-            let kernel_socket = JupyterWebSocket { inner: ws_stream };
-
+            let kernel_socket = JupyterWebSocket {
+                inner: ws_stream,
+                protocol_mode: ProtocolMode::Json,
+            };
             let (mut w, mut r): (JupyterWebSocketWriter, JupyterWebSocketReader) =
                 kernel_socket.split();
 
@@ -213,12 +214,15 @@ impl RemoteRunningKernel {
                 }
             });
 
+            let stdin_tx = request_tx.clone();
+
             anyhow::Ok(Box::new(Self {
                 _routing_task: routing_task,
                 _receiving_task: receiving_task,
                 remote_server,
                 working_directory,
                 request_tx,
+                stdin_tx,
                 // todo(kyle): pull this from the kernel API to start with
                 execution_state: ExecutionState::Idle,
                 kernel_info: None,
@@ -243,27 +247,31 @@ impl Debug for RemoteRunningKernel {
 }
 
 impl RunningKernel for RemoteRunningKernel {
-    fn request_tx(&self) -> futures::channel::mpsc::Sender<runtimelib::JupyterMessage> {
+    fn request_tx(&self) -> futures::channel::mpsc::Sender<jupyter_protocol::JupyterMessage> {
         self.request_tx.clone()
+    }
+
+    fn stdin_tx(&self) -> futures::channel::mpsc::Sender<jupyter_protocol::JupyterMessage> {
+        self.stdin_tx.clone()
     }
 
     fn working_directory(&self) -> &std::path::PathBuf {
         &self.working_directory
     }
 
-    fn execution_state(&self) -> &runtimelib::ExecutionState {
+    fn execution_state(&self) -> &jupyter_protocol::ExecutionState {
         &self.execution_state
     }
 
-    fn set_execution_state(&mut self, state: runtimelib::ExecutionState) {
+    fn set_execution_state(&mut self, state: jupyter_protocol::ExecutionState) {
         self.execution_state = state;
     }
 
-    fn kernel_info(&self) -> Option<&runtimelib::KernelInfoReply> {
+    fn kernel_info(&self) -> Option<&jupyter_protocol::KernelInfoReply> {
         self.kernel_info.as_ref()
     }
 
-    fn set_kernel_info(&mut self, info: runtimelib::KernelInfoReply) {
+    fn set_kernel_info(&mut self, info: jupyter_protocol::KernelInfoReply) {
         self.kernel_info = Some(info);
     }
 
@@ -290,5 +298,10 @@ impl RunningKernel for RemoteRunningKernel {
             );
             Ok(())
         })
+    }
+
+    fn kill(&mut self) {
+        self.request_tx.close_channel();
+        self.stdin_tx.close_channel();
     }
 }

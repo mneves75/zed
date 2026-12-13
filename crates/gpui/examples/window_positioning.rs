@@ -1,8 +1,14 @@
+#![cfg_attr(target_family = "wasm", no_main)]
+
+#[path = "example_support/fonts.rs"]
+mod example_support;
+
 use gpui::{
-    App, Application, Bounds, Context, DisplayId, Hsla, Pixels, SharedString, Size, Window,
+    App, Bounds, Context, DisplayId, Hsla, Pixels, SharedString, Size, Window,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, prelude::*,
     px, rgb,
 };
+use gpui_platform::application;
 
 struct WindowContent {
     text: SharedString,
@@ -62,11 +68,16 @@ fn build_window_options(display_id: DisplayId, bounds: Bounds<Pixels>) -> Window
         app_id: None,
         window_min_size: None,
         window_decorations: None,
+        tabbing_identifier: None,
+        ..Default::default()
     }
 }
 
-fn main() {
-    Application::new().run(|cx: &mut App| {
+fn run_example() {
+    application().run(|cx: &mut App| {
+        if !example_support::load_fonts(cx) {
+            return;
+        }
         // Create several new windows, positioned in the top right corner of each screen
         let size = Size {
             width: px(350.),
@@ -76,7 +87,7 @@ fn main() {
 
         for screen in cx.displays() {
             let bounds = Bounds {
-                origin: point(margin_offset, margin_offset),
+                origin: screen.bounds().origin + point(margin_offset, margin_offset),
                 size,
             };
 
@@ -135,7 +146,10 @@ fn main() {
             .unwrap();
 
             let bounds = Bounds {
-                origin: point(screen.bounds().center().x - size.center().x, margin_offset),
+                origin: point(
+                    screen.bounds().center().x - size.center().x,
+                    screen.bounds().top() + margin_offset,
+                ),
                 size,
             };
 
@@ -149,7 +163,10 @@ fn main() {
             .unwrap();
 
             let bounds = Bounds {
-                origin: point(margin_offset, screen.bounds().center().y - size.center().y),
+                origin: point(
+                    screen.bounds().left() + margin_offset,
+                    screen.bounds().center().y - size.center().y,
+                ),
                 size,
             };
 
@@ -181,7 +198,7 @@ fn main() {
 
             let bounds = Bounds {
                 origin: point(
-                    screen.bounds().size.width - size.width - margin_offset,
+                    screen.bounds().right() - size.width - margin_offset,
                     screen.bounds().center().y - size.center().y,
                 ),
                 size,
@@ -199,7 +216,7 @@ fn main() {
             let bounds = Bounds {
                 origin: point(
                     screen.bounds().center().x - size.center().x,
-                    screen.bounds().size.height - size.height - margin_offset,
+                    screen.bounds().bottom() - size.height - margin_offset,
                 ),
                 size,
             };
@@ -214,4 +231,16 @@ fn main() {
             .unwrap();
         }
     });
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn main() {
+    run_example();
+}
+
+#[cfg(target_family = "wasm")]
+#[wasm_bindgen::prelude::wasm_bindgen(start)]
+pub fn start() {
+    gpui_platform::web_init();
+    run_example();
 }

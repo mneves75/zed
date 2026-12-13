@@ -10,9 +10,9 @@ workspace = true
 
 [lib]
 path = "src/vim_mode_setting.rs"
+test = false
+doctest = false
 
 [dependencies]
-anyhow.workspace = true
 gpui.workspace = true
 settings.workspace = true
-workspace-hack.workspace = true

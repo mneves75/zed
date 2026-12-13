@@ -1,18 +1,16 @@
 mod ids;
-mod queries;
+pub mod queries;
 mod tables;
-#[cfg(test)]
-pub mod tests;
 
 use crate::{Error, Result};
 use anyhow::{Context as _, anyhow};
+use cloud_api_types::{ExtensionMetadata, ExtensionProvides};
 use collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use dashmap::DashMap;
 use futures::StreamExt;
 use project_repository_statuses::StatusKind;
-use rpc::ExtensionProvides;
 use rpc::{
-    ConnectionId, ExtensionMetadata,
+    ConnectionId,
     proto::{self},
 };
 use sea_orm::{
@@ -22,11 +20,10 @@ use sea_orm::{
     entity::prelude::*,
     sea_query::{Alias, Expr, OnConflict},
 };
-use semantic_version::SemanticVersion;
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::ops::RangeInclusive;
 use std::{
-    fmt::Write as _,
     future::Future,
     marker::PhantomData,
     ops::{Deref, DerefMut},
@@ -35,40 +32,36 @@ use std::{
 };
 use time::PrimitiveDateTime;
 use tokio::sync::{Mutex, OwnedMutexGuard};
+use util::paths::PathStyle;
 use worktree_settings_file::LocalSettingsKind;
 
-#[cfg(test)]
-pub use tests::TestDb;
-
 pub use ids::*;
-pub use queries::billing_customers::{CreateBillingCustomerParams, UpdateBillingCustomerParams};
-pub use queries::billing_subscriptions::{
-    CreateBillingSubscriptionParams, UpdateBillingSubscriptionParams,
-};
-pub use queries::contributors::ContributorSelector;
-pub use queries::processed_stripe_events::CreateProcessedStripeEventParams;
 pub use sea_orm::ConnectOptions;
-pub use tables::user::Model as User;
 pub use tables::*;
 
-#[cfg(test)]
+#[cfg(feature = "test-support")]
+pub type DatabaseTestHook = Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+#[cfg(feature = "test-support")]
 pub struct DatabaseTestOptions {
     pub executor: gpui::BackgroundExecutor,
     pub runtime: tokio::runtime::Runtime,
     pub query_failure_probability: parking_lot::Mutex<f64>,
+    pub before_language_server_capabilities_update: parking_lot::Mutex<Option<DatabaseTestHook>>,
+    pub before_optional_room_lock: parking_lot::Mutex<Option<DatabaseTestHook>>,
 }
 
 /// Database gives you a handle that lets you access the database.
 /// It handles pooling internally.
 pub struct Database {
-    options: ConnectOptions,
-    pool: DatabaseConnection,
+    pub options: ConnectOptions,
+    pub pool: DatabaseConnection,
     rooms: DashMap<RoomId, Arc<Mutex<()>>>,
     projects: DashMap<ProjectId, Arc<Mutex<()>>>,
     notification_kinds_by_id: HashMap<NotificationKindId, &'static str>,
     notification_kinds_by_name: HashMap<String, NotificationKindId>,
-    #[cfg(test)]
-    test_options: Option<DatabaseTestOptions>,
+    #[cfg(feature = "test-support")]
+    pub test_options: Option<DatabaseTestOptions>,
 }
 
 // The `Database` type has so many methods that its impl blocks are split into
@@ -84,7 +77,7 @@ impl Database {
             projects: DashMap::with_capacity(16384),
             notification_kinds_by_id: HashMap::default(),
             notification_kinds_by_name: HashMap::default(),
-            #[cfg(test)]
+            #[cfg(feature = "test-support")]
             test_options: None,
         })
     }
@@ -93,10 +86,15 @@ impl Database {
         &self.options
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "test-support")]
     pub fn reset(&self) {
         self.rooms.clear();
         self.projects.clear();
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn room_lock_count(&self) -> usize {
+        self.rooms.len()
     }
 
     pub async fn transaction<F, Fut, T>(&self, f: F) -> Result<T>
@@ -121,37 +119,59 @@ impl Database {
         self.run(body).await
     }
 
-    /// The same as room_transaction, but if you need to only optionally return a Room.
-    async fn optional_room_transaction<F, Fut, T>(
+    async fn optional_room_transaction<L, LFut, F, Fut, T>(
         &self,
+        find_room_id: L,
         f: F,
     ) -> Result<Option<TransactionGuard<T>>>
     where
-        F: Send + Fn(TransactionHandle) -> Fut,
-        Fut: Send + Future<Output = Result<Option<(RoomId, T)>>>,
+        L: Send + FnOnce() -> LFut,
+        LFut: Send + Future<Output = Result<Option<RoomId>>>,
+        F: Send + Sync + Fn(RoomId, TransactionHandle) -> Fut,
+        Fut: Send + Future<Output = Result<OptionalRoomTransaction<T>>>,
     {
         let body = async {
-            let (tx, result) = self.with_transaction(&f).await?;
-            match result {
-                Ok(Some((room_id, data))) => {
-                    let lock = self.rooms.entry(room_id).or_default().clone();
-                    let _guard = lock.lock_owned().await;
-                    match tx.commit().await.map_err(Into::into) {
-                        Ok(()) => Ok(Some(TransactionGuard {
+            let mut room_id = find_room_id().await?;
+
+            loop {
+                let Some(current_room_id) = room_id else {
+                    return Ok(None);
+                };
+
+                #[cfg(feature = "test-support")]
+                self.run_test_hook(|options| &options.before_optional_room_lock)
+                    .await;
+                let lock = self.rooms.entry(current_room_id).or_default().clone();
+                let _guard = lock.lock_owned().await;
+
+                let (tx, result) = self.with_transaction(&|tx| f(current_room_id, tx)).await?;
+                match result {
+                    Ok(OptionalRoomTransaction::Done(Some(data))) => {
+                        tx.commit().await?;
+                        return Ok(Some(TransactionGuard {
                             data,
                             _guard,
                             _not_send: PhantomData,
-                        })),
-                        Err(error) => Err(error),
+                        }));
                     }
-                }
-                Ok(None) => match tx.commit().await.map_err(Into::into) {
-                    Ok(()) => Ok(None),
-                    Err(error) => Err(error),
-                },
-                Err(error) => {
-                    tx.rollback().await?;
-                    Err(error)
+                    Ok(OptionalRoomTransaction::Done(None)) => {
+                        tx.commit().await?;
+                        return Ok(None);
+                    }
+                    Ok(OptionalRoomTransaction::Retry(next_room_id)) => {
+                        tx.rollback().await?;
+                        drop(_guard);
+                        if next_room_id == current_room_id {
+                            return Err(anyhow!(
+                                "optional room transaction retried with the same room id"
+                            ))?;
+                        }
+                        room_id = Some(next_room_id);
+                    }
+                    Err(error) => {
+                        tx.rollback().await?;
+                        return Err(error);
+                    }
                 }
             }
         };
@@ -250,29 +270,49 @@ impl Database {
         Ok((tx, result))
     }
 
+    #[cfg(feature = "test-support")]
+    pub(crate) async fn run_test_hook(
+        &self,
+        select: impl FnOnce(&DatabaseTestOptions) -> &parking_lot::Mutex<Option<DatabaseTestHook>>,
+    ) {
+        let hook = self
+            .test_options
+            .as_ref()
+            .and_then(|options| select(options).lock().clone());
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
     async fn run<F, T>(&self, future: F) -> Result<T>
     where
         F: Future<Output = Result<T>>,
     {
-        #[cfg(test)]
+        #[cfg(feature = "test-support")]
         {
-            use rand::prelude::*;
-
+            if tokio::runtime::Handle::try_current().is_ok() {
+                return future.await;
+            }
             let test_options = self.test_options.as_ref().unwrap();
             test_options.executor.simulate_random_delay().await;
             let fail_probability = *test_options.query_failure_probability.lock();
-            if test_options.executor.rng().gen_bool(fail_probability) {
+            if test_options.executor.rng().random_bool(fail_probability) {
                 return Err(anyhow!("simulated query failure"))?;
             }
 
             test_options.runtime.block_on(future)
         }
 
-        #[cfg(not(test))]
+        #[cfg(not(feature = "test-support"))]
         {
             future.await
         }
     }
+}
+
+enum OptionalRoomTransaction<T> {
+    Done(Option<T>),
+    Retry(RoomId),
 }
 
 /// A handle to a [`DatabaseTransaction`].
@@ -335,64 +375,16 @@ impl Contact {
 
 pub type NotificationBatch = Vec<(UserId, proto::Notification)>;
 
-pub struct CreatedChannelMessage {
-    pub message_id: MessageId,
-    pub participant_connection_ids: HashSet<ConnectionId>,
-    pub notifications: NotificationBatch,
-}
-
-pub struct UpdatedChannelMessage {
-    pub message_id: MessageId,
-    pub participant_connection_ids: Vec<ConnectionId>,
-    pub notifications: NotificationBatch,
-    pub reply_to_message_id: Option<MessageId>,
-    pub timestamp: PrimitiveDateTime,
-    pub deleted_mention_notification_ids: Vec<NotificationId>,
-    pub updated_mention_notifications: Vec<rpc::proto::Notification>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, FromQueryResult, Serialize, Deserialize)]
 pub struct Invite {
     pub email_address: String,
     pub email_confirmation_code: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-pub struct NewSignup {
-    pub email_address: String,
-    pub platform_mac: bool,
-    pub platform_windows: bool,
-    pub platform_linux: bool,
-    pub editor_features: Vec<String>,
-    pub programming_languages: Vec<String>,
-    pub device_id: Option<String>,
-    pub added_to_mailing_list: bool,
-    pub created_at: Option<DateTime>,
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, FromQueryResult)]
-pub struct WaitlistSummary {
-    pub count: i64,
-    pub linux_count: i64,
-    pub mac_count: i64,
-    pub windows_count: i64,
-    pub unknown_count: i64,
-}
-
-/// The parameters to create a new user.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct NewUserParams {
-    pub github_login: String,
-    pub github_user_id: i32,
-}
-
 /// The result of creating a new user.
 #[derive(Debug)]
 pub struct NewUserResult {
     pub user_id: UserId,
-    pub metrics_id: String,
-    pub inviting_user_id: Option<UserId>,
-    pub signup_device_id: Option<String>,
 }
 
 /// The result of updating a channel membership.
@@ -491,9 +483,7 @@ pub struct ChannelsForUser {
     pub invited_channels: Vec<Channel>,
 
     pub observed_buffer_versions: Vec<proto::ChannelBufferVersion>,
-    pub observed_channel_messages: Vec<proto::ChannelMessageId>,
     pub latest_buffer_versions: Vec<proto::ChannelBufferVersion>,
-    pub latest_channel_messages: Vec<proto::ChannelMessageId>,
 }
 
 #[derive(Debug)]
@@ -550,6 +540,9 @@ impl RejoinedProject {
                     root_name: worktree.root_name.clone(),
                     visible: worktree.visible,
                     abs_path: worktree.abs_path.clone(),
+                    root_repo_common_dir: None,
+                    // todo(collab): Get this field from database
+                    root_repo_is_linked_worktree: false,
                 })
                 .collect(),
             collaborators: self
@@ -577,6 +570,7 @@ pub struct RejoinedWorktree {
     pub settings_files: Vec<WorktreeSettingsFile>,
     pub scan_id: u64,
     pub completed_scan_id: u64,
+    pub root_repo_common_dir: Option<String>,
 }
 
 pub struct LeftRoom {
@@ -606,6 +600,8 @@ pub struct Project {
     pub worktrees: BTreeMap<u64, Worktree>,
     pub repositories: Vec<proto::UpdateRepository>,
     pub language_servers: Vec<LanguageServer>,
+    pub path_style: PathStyle,
+    pub features: Vec<String>,
 }
 
 pub struct ProjectCollaborator {
@@ -654,6 +650,7 @@ pub struct Worktree {
     pub settings_files: Vec<WorktreeSettingsFile>,
     pub scan_id: u64,
     pub completed_scan_id: u64,
+    pub root_repo_common_dir: Option<String>,
 }
 
 #[derive(Debug)]
@@ -661,6 +658,7 @@ pub struct WorktreeSettingsFile {
     pub path: String,
     pub content: String,
     pub kind: LocalSettingsKind,
+    pub outside_worktree: bool,
 }
 
 pub struct NewExtensionVersion {
@@ -677,7 +675,7 @@ pub struct NewExtensionVersion {
 
 pub struct ExtensionVersionConstraints {
     pub schema_versions: RangeInclusive<i32>,
-    pub wasm_api_versions: RangeInclusive<SemanticVersion>,
+    pub wasm_api_versions: RangeInclusive<semver::Version>,
 }
 
 impl LocalSettingsKind {
@@ -690,7 +688,7 @@ impl LocalSettingsKind {
         }
     }
 
-    pub fn to_proto(&self) -> proto::LocalSettingsKind {
+    pub fn to_proto(self) -> proto::LocalSettingsKind {
         match self {
             Self::Settings => proto::LocalSettingsKind::Settings,
             Self::Tasks => proto::LocalSettingsKind::Tasks,
@@ -748,6 +746,12 @@ fn db_status_to_proto(
         status: Some(proto::GitFileStatus {
             variant: Some(variant),
         }),
+        diff_stat_added: entry.lines_added.map(|v| v as u32),
+        diff_stat_deleted: entry.lines_deleted.map(|v| v as u32),
+        staged_diff_stat_added: None,
+        staged_diff_stat_deleted: None,
+        unstaged_diff_stat_added: None,
+        unstaged_diff_stat_deleted: None,
     })
 }
 
@@ -758,7 +762,6 @@ fn proto_status_to_db(
 
     let (status_kind, first_status, second_status) = status_entry
         .status
-        .clone()
         .and_then(|status| status.variant)
         .map_or(
             (StatusKind::Untracked, None, None),

@@ -1,3 +1,8 @@
+---
+title: Go
+description: "Configure Go language support in Zed, including language servers, formatting, and debugging."
+---
+
 # Go
 
 Go support is available natively in Zed.
@@ -62,7 +67,7 @@ Use
     "gopls": {
         "initialization_options": {
             "hints": {
-                ....
+                // ....
             }
         }
     }
@@ -73,17 +78,52 @@ to override these settings.
 
 See [gopls inlayHints documentation](https://github.com/golang/tools/blob/master/gopls/doc/inlayHints.md) for more information.
 
+## Code Lens
+
+Zed enables the `test` code lens for `gopls` by default. This shows "run test" and "run benchmark" links above `Test` and `Benchmark` functions in `*_test.go` files. To use them, enable the `code_lens` setting:
+
+```json [settings]
+{
+  "code_lens": "on"
+}
+```
+
+You can override the default code lens settings in your `settings.json`:
+
+```json [settings]
+{
+  "lsp": {
+    "gopls": {
+      "initialization_options": {
+        "codelenses": {
+          "test": true,
+          "generate": true,
+          "regenerate_cgo": true,
+          "tidy": true,
+          "upgrade_dependency": true,
+          "vendor": true
+        }
+      }
+    }
+  }
+}
+```
+
+See [gopls code lenses documentation](https://go.dev/gopls/codelenses) for more information.
+
 ## Debugging
 
-Zed supports zero-configuration debugging of Go tests and entry points (`func main`). Run {#action debugger::Start} ({#kb debugger::Start}) to see a contextual list of these preconfigured debug tasks.
+Zed supports zero-configuration debugging of Go tests and entry points (`func main`) using Delve. Run {#action debugger::Start} ({#kb debugger::Start}) to see a contextual list of these preconfigured debug tasks.
 
 For more control, you can add debug configurations to `.zed/debug.json`. See below for examples.
+
+- [Delve configuration documentation](https://github.com/go-delve/delve/blob/master/Documentation/api/dap/README.md#launch-and-attach-configurations)
 
 ### Debug Go Packages
 
 To debug a specific package, you can do so by setting the Delve mode to "debug". In this case "program" should be set to the package name.
 
-```json
+```json [debug]
 [
   {
     "label": "Go (Delve)",
@@ -110,7 +150,7 @@ To debug a specific package, you can do so by setting the Delve mode to "debug".
 To debug the tests for a package, set the Delve mode to "test".
 The "program" is still the package name, and you can use the "buildFlags" to do things like set tags, and the "args" to set args on the test binary. (See `go help testflags` for more information on doing that).
 
-```json
+```json [debug]
 [
   {
     "label": "Run integration tests",
@@ -130,7 +170,7 @@ The "program" is still the package name, and you can use the "buildFlags" to do 
 If you need to build your application with a specific command, you can use the "exec" mode of Delve. In this case "program" should point to an executable,
 and the "build" command should build that.
 
-```json
+```json [debug]
 [
   {
     "label": "Debug Prebuilt Unit Tests",
@@ -160,7 +200,7 @@ and the "build" command should build that.
 
 You might find yourself needing to connect to an existing instance of Delve that's not necessarily running on your machine; in such case, you can use `tcp_arguments` to instrument Zed's connection to Delve.
 
-```json
+```json [debug]
 [
   {
     "adapter": "Delve",
@@ -172,7 +212,7 @@ You might find yourself needing to connect to an existing instance of Delve that
     "request": "launch",
     "mode": "exec",
     "stopOnEntry": false,
-    "tcp_connection": { "host": "123.456.789.012", "port": 53412 }
+    "tcp_connection": { "host": "127.0.0.1", "port": 53412 }
   }
 ]
 ```
@@ -194,3 +234,33 @@ In such case Zed won't spawn a new instance of Delve, as it opts to use an exist
 - Tree-sitter:
   [tree-sitter-go-work](https://github.com/d1y/tree-sitter-go-work)
 - Language Server: N/A
+
+## Using the Tailwind CSS Language Server with Templ
+
+To get all the features (autocomplete, linting, etc.) from the [Tailwind CSS language server](https://github.com/tailwindlabs/tailwindcss-intellisense/tree/HEAD/packages/tailwindcss-language-server#readme) in [Templ](https://github.com/a-h/templ) files, you need to enable the language server for Templ and configure where it should look for CSS classes by adding the following to your `settings.json`:
+
+```json [settings]
+{
+  "languages": {
+    "Templ": {
+      "language_servers": ["tailwindcss-language-server", "..."]
+    }
+  },
+  "lsp": {
+    "tailwindcss-language-server": {
+      "settings": {
+        "includeLanguages": {
+          "templ": "html"
+        },
+        "experimental": {
+          "classRegex": ["class=\"([^\"]*)\""]
+        }
+      }
+    }
+  }
+}
+```
+
+> Note: Unlike other languages, you need to tell Tailwind to treat `.templ` files as HTML explicitly.
+
+This gives you Tailwind CSS completions inside `class="..."` attributes in your `.templ` files.

@@ -1,11 +1,11 @@
 use anyhow::{Context as _, Result, anyhow};
 use collections::HashMap;
 use gpui::{Context, Entity, Window};
-use multi_buffer::{MultiBuffer, ToOffset};
+use multi_buffer::{BufferOffset, MultiBuffer, ToOffset};
 use std::ops::Range;
 use util::ResultExt as _;
 
-use language::{BufferSnapshot, JsxTagAutoCloseConfig, Node};
+use language::{BufferSnapshot, JsxTagAutoCloseConfig, Node, language_settings::LanguageSettings};
 use text::{Anchor, OffsetRangeExt as _};
 
 use crate::{Editor, SelectionEffects};
@@ -19,7 +19,7 @@ pub struct JsxTagCompletionState {
 /// that corresponds to the tag name
 /// Note that this is not configurable, i.e. we assume the first
 /// named child of a tag node is the tag name
-const TS_NODE_TAG_NAME_CHILD_INDEX: usize = 0;
+const TS_NODE_TAG_NAME_CHILD_INDEX: u32 = 0;
 
 /// Maximum number of parent elements to walk back when checking if an open tag
 /// is already closed.
@@ -37,7 +37,7 @@ pub(crate) fn should_auto_close(
         let text = buffer
             .text_for_range(edited_range.clone())
             .collect::<String>();
-        let edited_range = edited_range.to_offset(&buffer);
+        let edited_range = edited_range.to_offset(buffer);
         if !text.ends_with(">") {
             continue;
         }
@@ -51,12 +51,11 @@ pub(crate) fn should_auto_close(
             continue;
         };
         let mut jsx_open_tag_node = node;
-        if node.grammar_name() != config.open_tag_node_name {
-            if let Some(parent) = node.parent() {
-                if parent.grammar_name() == config.open_tag_node_name {
-                    jsx_open_tag_node = parent;
-                }
-            }
+        if node.grammar_name() != config.open_tag_node_name
+            && let Some(parent) = node.parent()
+            && parent.grammar_name() == config.open_tag_node_name
+        {
+            jsx_open_tag_node = parent;
         }
         if jsx_open_tag_node.grammar_name() != config.open_tag_node_name {
             continue;
@@ -87,9 +86,9 @@ pub(crate) fn should_auto_close(
         });
     }
     if to_auto_edit.is_empty() {
-        return None;
+        None
     } else {
-        return Some(to_auto_edit);
+        Some(to_auto_edit)
     }
 }
 
@@ -182,12 +181,12 @@ pub(crate) fn generate_auto_close_edits(
          */
         {
             let tag_node_name_equals = |node: &Node, name: &str| {
-                let is_empty = name.len() == 0;
+                let is_empty = name.is_empty();
                 if let Some(node_name) = node.named_child(TS_NODE_TAG_NAME_CHILD_INDEX) {
                     let range = node_name.byte_range();
                     return buffer.text_for_range(range).equals_str(name);
                 }
-                return is_empty;
+                is_empty
             };
 
             let tree_root_node = {
@@ -208,7 +207,7 @@ pub(crate) fn generate_auto_close_edits(
                     cur = descendant;
                 }
 
-                assert!(ancestors.len() > 0);
+                assert!(!ancestors.is_empty());
 
                 let mut tree_root_node = open_tag;
 
@@ -228,7 +227,7 @@ pub(crate) fn generate_auto_close_edits(
                             let has_open_tag_with_same_tag_name = ancestor
                                 .named_child(0)
                                 .filter(|n| n.kind() == config.open_tag_node_name)
-                                .map_or(false, |element_open_tag_node| {
+                                .is_some_and(|element_open_tag_node| {
                                     tag_node_name_equals(&element_open_tag_node, &tag_name)
                                 });
                             if has_open_tag_with_same_tag_name {
@@ -264,8 +263,7 @@ pub(crate) fn generate_auto_close_edits(
             }
 
             let is_after_open_tag = |node: &Node| {
-                return node.start_byte() < open_tag.start_byte()
-                    && node.end_byte() < open_tag.start_byte();
+                node.start_byte() < open_tag.start_byte() && node.end_byte() < open_tag.start_byte()
             };
 
             // perf: use cursor for more efficient traversal
@@ -284,10 +282,8 @@ pub(crate) fn generate_auto_close_edits(
                         unclosed_open_tag_count -= 1;
                     }
                 } else if has_erroneous_close_tag && kind == erroneous_close_tag_node_name {
-                    if tag_node_name_equals(&node, &tag_name) {
-                        if !is_after_open_tag(&node) {
-                            unclosed_open_tag_count -= 1;
-                        }
+                    if tag_node_name_equals(&node, &tag_name) && !is_after_open_tag(&node) {
+                        unclosed_open_tag_count -= 1;
                     }
                 } else if kind == config.jsx_element_node_name {
                     // perf: filter only open,close,element,erroneous nodes
@@ -304,7 +300,7 @@ pub(crate) fn generate_auto_close_edits(
         let edit_range = edit_anchor..edit_anchor;
         edits.push((edit_range, format!("</{}>", tag_name)));
     }
-    return Ok(edits);
+    Ok(edits)
 }
 
 pub(crate) fn refresh_enabled_in_any_buffer(
@@ -312,34 +308,32 @@ pub(crate) fn refresh_enabled_in_any_buffer(
     multi_buffer: &Entity<MultiBuffer>,
     cx: &Context<Editor>,
 ) {
-    editor.jsx_tag_auto_close_enabled_in_any_buffer = {
-        let multi_buffer = multi_buffer.read(cx);
-        let mut found_enabled = false;
-        multi_buffer.for_each_buffer(|buffer| {
-            if found_enabled {
-                return;
-            }
+    editor.jsx_tag_auto_close_enabled_buffers.clear();
+    multi_buffer.read(cx).for_each_buffer(&mut |buffer| {
+        refresh_enabled_for_buffer(editor, buffer, cx);
+    });
+}
 
-            let buffer = buffer.read(cx);
-            let snapshot = buffer.snapshot();
-            for syntax_layer in snapshot.syntax_layers() {
-                let language = syntax_layer.language;
-                if language.config().jsx_tag_auto_close.is_none() {
-                    continue;
-                }
-                let language_settings = language::language_settings::language_settings(
-                    Some(language.name()),
-                    snapshot.file(),
-                    cx,
-                );
-                if language_settings.jsx_tag_auto_close.enabled {
-                    found_enabled = true;
-                }
-            }
-        });
-
-        found_enabled
-    };
+pub(crate) fn refresh_enabled_for_buffer(
+    editor: &mut Editor,
+    buffer: &Entity<language::Buffer>,
+    cx: &Context<Editor>,
+) {
+    let buffer = buffer.read(cx);
+    let enabled = buffer.snapshot().syntax_layers_languages().any(|language| {
+        language.config().jsx_tag_auto_close.is_some()
+            && LanguageSettings::resolve(Some(buffer), Some(&language.name()), cx)
+                .jsx_tag_auto_close
+    });
+    if enabled {
+        editor
+            .jsx_tag_auto_close_enabled_buffers
+            .insert(buffer.remote_id());
+    } else {
+        editor
+            .jsx_tag_auto_close_enabled_buffers
+            .remove(&buffer.remote_id());
+    }
 }
 
 pub(crate) type InitialBufferVersionsMap = HashMap<language::BufferId, clock::Global>;
@@ -354,23 +348,25 @@ pub(crate) fn construct_initial_buffer_versions_map<
 ) -> InitialBufferVersionsMap {
     let mut initial_buffer_versions = InitialBufferVersionsMap::default();
 
-    if !editor.jsx_tag_auto_close_enabled_in_any_buffer {
+    if editor.jsx_tag_auto_close_enabled_buffers.is_empty() || edits.is_empty() {
         return initial_buffer_versions;
     }
 
+    let multibuffer = editor.buffer.read(cx);
+    let snapshot = multibuffer.snapshot(cx);
+
     for (edit_range, _) in edits {
-        let edit_range_buffer = editor
-            .buffer()
-            .read(cx)
-            .excerpt_containing(edit_range.end, cx)
-            .map(|e| e.1);
+        let anchor = snapshot.anchor_before(edit_range.end);
+        let edit_range_buffer = snapshot
+            .anchor_to_buffer_anchor(anchor)
+            .and_then(|(text_anchor, _)| multibuffer.buffer(text_anchor.buffer_id));
         if let Some(buffer) = edit_range_buffer {
             let (buffer_id, buffer_version) =
                 buffer.read_with(cx, |buffer, _| (buffer.remote_id(), buffer.version.clone()));
             initial_buffer_versions.insert(buffer_id, buffer_version);
         }
     }
-    return initial_buffer_versions;
+    initial_buffer_versions
 }
 
 pub(crate) fn handle_from(
@@ -379,7 +375,7 @@ pub(crate) fn handle_from(
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) {
-    if !editor.jsx_tag_auto_close_enabled_in_any_buffer {
+    if editor.jsx_tag_auto_close_enabled_buffers.is_empty() || initial_buffer_versions.is_empty() {
         return;
     }
 
@@ -410,7 +406,7 @@ pub(crate) fn handle_from(
             };
 
             let language_settings = snapshot.settings_at(edit.new.end, cx);
-            if !language_settings.jsx_tag_auto_close.enabled {
+            if !language_settings.jsx_tag_auto_close {
                 continue;
             }
 
@@ -447,7 +443,7 @@ pub(crate) fn handle_from(
                 };
             }
 
-            let buffer_snapshot = buffer.read_with(cx, |buf, _| buf.snapshot()).ok()?;
+            let buffer_snapshot = buffer.read_with(cx, |buf, _| buf.snapshot());
 
             let Some(edit_behavior_state) =
                 should_auto_close(&buffer_snapshot, &edited_ranges, &jsx_tag_auto_close_config)
@@ -458,12 +454,9 @@ pub(crate) fn handle_from(
             let ensure_no_edits_since_start = || -> Option<()> {
                 let has_edits_since_start = this
                     .read_with(cx, |this, cx| {
-                        this.buffer
-                            .read(cx)
-                            .buffer(buffer_id)
-                            .map_or(true, |buffer| {
-                                buffer.read(cx).has_edits_since(&buffer_version_initial)
-                            })
+                        this.buffer.read(cx).buffer(buffer_id).is_none_or(|buffer| {
+                            buffer.read(cx).has_edits_since(&buffer_version_initial)
+                        })
                     })
                     .ok()?;
 
@@ -514,19 +507,19 @@ pub(crate) fn handle_from(
 
             {
                 let selections = this
-                    .read_with(cx, |this, _| this.selections.disjoint_anchors().clone())
+                    .read_with(cx, |this, _| this.selections.disjoint_anchors_arc())
                     .ok()?;
                 for selection in selections.iter() {
                     let Some(selection_buffer_offset_head) =
                         multi_buffer_snapshot.point_to_buffer_offset(selection.head())
                     else {
-                        base_selections.push(selection.clone());
+                        base_selections.push(*selection);
                         continue;
                     };
                     let Some(selection_buffer_offset_tail) =
                         multi_buffer_snapshot.point_to_buffer_offset(selection.tail())
                     else {
-                        base_selections.push(selection.clone());
+                        base_selections.push(*selection);
                         continue;
                     };
 
@@ -534,7 +527,7 @@ pub(crate) fn handle_from(
                         == buffer_id
                         && selection_buffer_offset_tail.0.remote_id() == buffer_id;
                     if !is_entirely_in_buffer {
-                        base_selections.push(selection.clone());
+                        base_selections.push(*selection);
                         continue;
                     }
 
@@ -542,7 +535,7 @@ pub(crate) fn handle_from(
                     let selection_buffer_offset_tail = selection_buffer_offset_tail.1;
                     buffer_selection_map.insert(
                         (selection_buffer_offset_head, selection_buffer_offset_tail),
-                        (selection.clone(), None),
+                        (*selection, None),
                     );
                 }
             }
@@ -553,9 +546,10 @@ pub(crate) fn handle_from(
                 if edit_range_offset.start != edit_range_offset.end {
                     continue;
                 }
-                if let Some(selection) =
-                    buffer_selection_map.get_mut(&(edit_range_offset.start, edit_range_offset.end))
-                {
+                if let Some(selection) = buffer_selection_map.get_mut(&(
+                    BufferOffset(edit_range_offset.start),
+                    BufferOffset(edit_range_offset.end),
+                )) {
                     if selection.0.head().bias() != text::Bias::Right
                         || selection.0.tail().bias() != text::Bias::Right
                     {
@@ -573,11 +567,9 @@ pub(crate) fn handle_from(
                 }
             }
 
-            buffer
-                .update(cx, |buffer, cx| {
-                    buffer.edit(edits, None, cx);
-                })
-                .ok()?;
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit(edits, None, cx);
+            });
 
             if any_selections_need_update {
                 let multi_buffer_snapshot = this
@@ -588,8 +580,8 @@ pub(crate) fn handle_from(
 
                 base_selections.extend(buffer_selection_map.values().map(|selection| {
                     match &selection.1 {
-                        Some(left_biased_selection) => left_biased_selection.clone(),
-                        None => selection.0.clone(),
+                        Some(left_biased_selection) => *left_biased_selection,
+                        None => selection.0,
                     }
                 }));
 
@@ -626,15 +618,22 @@ mod jsx_tag_autoclose_tests {
     };
 
     use super::*;
-    use gpui::{AppContext as _, TestAppContext};
-    use language::language_settings::JsxTagAutoCloseSettings;
+    use gpui::{AppContext as _, TestAppContext, UpdateGlobal as _};
+    use language::{Language, LanguageConfig, LanguageRegistry};
     use languages::language;
-    use multi_buffer::ExcerptRange;
+    use multi_buffer::{MultiBufferOffset, PathKey};
+    use settings::{LocalSettingsKind, LocalSettingsPath, SettingsStore};
+    use std::{path::Path, sync::Arc};
     use text::Selection;
+    use util::rel_path::rel_path;
 
     async fn test_setup(cx: &mut TestAppContext) -> EditorTestContext {
         init_test(cx, |settings| {
-            settings.defaults.jsx_tag_auto_close = Some(JsxTagAutoCloseSettings { enabled: true });
+            settings
+                .defaults
+                .jsx_tag_auto_close
+                .get_or_insert_default()
+                .enabled = Some(true);
         });
 
         let mut cx = EditorTestContext::new(cx).await;
@@ -794,9 +793,256 @@ mod jsx_tag_autoclose_tests {
     );
 
     #[gpui::test]
+    async fn test_enabled_buffers_follow_multibuffer_changes(cx: &mut TestAppContext) {
+        init_test(cx, |settings| {
+            settings
+                .defaults
+                .jsx_tag_auto_close
+                .get_or_insert_default()
+                .enabled = Some(true);
+        });
+        let tsx = language("tsx", tree_sitter_typescript::LANGUAGE_TSX.into());
+        let buffer_a = cx.new(|cx| {
+            let mut buffer = language::Buffer::local("<div />", cx);
+            buffer.set_language(Some(tsx.clone()), cx);
+            buffer
+        });
+        let buffer_b = cx.new(|cx| {
+            let mut buffer = language::Buffer::local("<span />", cx);
+            buffer.set_language(Some(tsx.clone()), cx);
+            buffer
+        });
+        cx.run_until_parked();
+
+        let multibuffer = cx.new(|cx| {
+            let mut multibuffer = MultiBuffer::new(language::Capability::ReadWrite);
+            let range = language::Point::zero()..buffer_a.read(cx).max_point();
+            multibuffer.set_excerpts_for_path(PathKey::sorted(0), buffer_a.clone(), [range], 0, cx);
+            multibuffer
+        });
+        let editor = cx.add_window(|window, cx| build_editor(multibuffer, window, cx));
+        let mut cx = EditorTestContext::for_editor(editor, cx).await;
+        let (buffer_a_id, buffer_b_id) = cx.update_editor(|editor, _, cx| {
+            let buffer_a_id = buffer_a.read(cx).remote_id();
+            let buffer_b_id = buffer_b.read(cx).remote_id();
+            assert_eq!(
+                editor.jsx_tag_auto_close_enabled_buffers,
+                [buffer_a_id].into_iter().collect()
+            );
+            (buffer_a_id, buffer_b_id)
+        });
+
+        // This buffer has already parsed, so adding it need not produce a reparse event.
+        cx.update_multibuffer(|multibuffer, cx| {
+            let range = language::Point::zero()..buffer_b.read(cx).max_point();
+            multibuffer.set_excerpts_for_path(PathKey::sorted(1), buffer_b.clone(), [range], 0, cx);
+        });
+        cx.run_until_parked();
+        cx.update_editor(|editor, _, _| {
+            assert_eq!(
+                editor.jsx_tag_auto_close_enabled_buffers,
+                [buffer_a_id, buffer_b_id].into_iter().collect()
+            );
+        });
+
+        cx.update_multibuffer(|multibuffer, cx| {
+            multibuffer.remove_excerpts_for_paths(vec![PathKey::sorted(0)], cx);
+        });
+        cx.run_until_parked();
+        cx.update_editor(|editor, _, cx| {
+            assert_eq!(
+                editor.jsx_tag_auto_close_enabled_buffers,
+                [buffer_b_id].into_iter().collect()
+            );
+            buffer_b.update(cx, |buffer, cx| buffer.set_language(None, cx));
+        });
+        cx.run_until_parked();
+        cx.update_editor(|editor, _, cx| {
+            assert!(editor.jsx_tag_auto_close_enabled_buffers.is_empty());
+            buffer_b.update(cx, |buffer, cx| buffer.set_language(Some(tsx), cx));
+        });
+        cx.run_until_parked();
+        cx.update_editor(|editor, _, _| {
+            assert_eq!(
+                editor.jsx_tag_auto_close_enabled_buffers,
+                [buffer_b_id].into_iter().collect()
+            );
+        });
+
+        for enabled in [false, true] {
+            cx.update_editor(|_, _, cx| {
+                settings::SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings
+                            .project
+                            .all_languages
+                            .defaults
+                            .jsx_tag_auto_close
+                            .get_or_insert_default()
+                            .enabled = Some(enabled);
+                    });
+                });
+            });
+            cx.run_until_parked();
+            cx.update_editor(|editor, _, _| {
+                assert_eq!(
+                    editor.jsx_tag_auto_close_enabled_buffers.is_empty(),
+                    !enabled
+                );
+            });
+        }
+
+        cx.update_multibuffer(|multibuffer, cx| {
+            multibuffer.remove_excerpts_for_paths(vec![PathKey::sorted(1)], cx);
+        });
+        cx.run_until_parked();
+        cx.update_editor(|editor, _, _| {
+            assert!(editor.jsx_tag_auto_close_enabled_buffers.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_enabled_buffers_follow_injected_language_settings_on_file_move(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx, |_| {});
+        let fs = project::FakeFs::new(cx.executor());
+        let root = Path::new(if cfg!(windows) {
+            "C:\\project"
+        } else {
+            "/project"
+        });
+        fs.insert_tree(
+            root,
+            serde_json::json!({
+                "enabled": {"example.html": "<script><div /></script>"},
+                "disabled": {}
+            }),
+        )
+        .await;
+        let project = project::Project::test(fs, [root], cx).await;
+        let worktree = project.update(cx, |project, cx| {
+            project.worktrees(cx).next().expect("test worktree")
+        });
+        let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            for (directory, enabled) in [("enabled", true), ("disabled", false)] {
+                let settings = serde_json::json!({
+                    "languages": {"TSX": {"jsx_tag_auto_close": {"enabled": enabled}}}
+                });
+                store
+                    .set_local_settings(
+                        worktree_id,
+                        LocalSettingsPath::InWorktree(rel_path(directory).into()),
+                        LocalSettingsKind::Settings,
+                        Some(&settings.to_string()),
+                        cx,
+                    )
+                    .expect("valid injected-language settings");
+            }
+        });
+        let file = worktree
+            .update(cx, |worktree, cx| {
+                worktree.load_file(rel_path("enabled/example.html"), cx)
+            })
+            .await
+            .expect("test file")
+            .file;
+        let html = Arc::new(
+            Language::new(
+                LanguageConfig {
+                    name: "HTML".into(),
+                    ..Default::default()
+                },
+                Some(tree_sitter_html::LANGUAGE.into()),
+            )
+            .with_injection_query(
+                r#"
+                (script_element
+                    (raw_text) @injection.content
+                    (#set! injection.language "tsx"))
+                "#,
+            )
+            .expect("valid TSX injection query"),
+        );
+        let tsx = language("tsx", tree_sitter_typescript::LANGUAGE_TSX.into());
+        let registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        registry.add(html.clone());
+        registry.add(tsx.clone());
+        let buffer = cx.new(|cx| {
+            let mut buffer = language::Buffer::local("<script><div /></script>", cx);
+            buffer.file_updated(file.clone(), cx);
+            buffer.set_language_registry(registry);
+            buffer.set_language(Some(html), cx);
+            buffer
+        });
+        cx.run_until_parked();
+        let root_settings = buffer.read_with(cx, |buffer, cx| {
+            assert!(
+                buffer
+                    .snapshot()
+                    .syntax_layers_languages()
+                    .any(|language| language.name() == tsx.name())
+            );
+            LanguageSettings::resolve(Some(buffer), None, cx)
+        });
+        let multibuffer = cx.new(|cx| {
+            let mut multibuffer = MultiBuffer::new(language::Capability::ReadWrite);
+            let range = language::Point::zero()..buffer.read(cx).max_point();
+            multibuffer.set_excerpts_for_path(PathKey::sorted(0), buffer.clone(), [range], 0, cx);
+            multibuffer
+        });
+        let editor = cx.add_window(|window, cx| build_editor(multibuffer, window, cx));
+        cx.run_until_parked();
+        let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
+        let mut cx = EditorTestContext::for_editor(editor, cx).await;
+        cx.update_editor(|editor, _, _| {
+            assert!(
+                editor
+                    .jsx_tag_auto_close_enabled_buffers
+                    .contains(&buffer_id)
+            );
+        });
+
+        for (path, enabled) in [
+            ("disabled/example.html", false),
+            ("enabled/example.html", true),
+        ] {
+            let mut moved_file = (*file).clone();
+            moved_file.path = rel_path(path).into();
+            buffer.update(&mut cx.cx, |buffer, cx| {
+                buffer.file_updated(Arc::new(moved_file), cx);
+            });
+            cx.run_until_parked();
+            cx.update_editor(|editor, _, cx| {
+                let buffer = buffer.read(cx);
+                assert_eq!(
+                    LanguageSettings::resolve(Some(buffer), None, cx),
+                    root_settings
+                );
+                assert_eq!(
+                    LanguageSettings::resolve(Some(buffer), Some(&tsx.name()), cx)
+                        .jsx_tag_auto_close,
+                    enabled
+                );
+                assert_eq!(
+                    editor
+                        .jsx_tag_auto_close_enabled_buffers
+                        .contains(&buffer_id),
+                    enabled
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     async fn test_multibuffer(cx: &mut TestAppContext) {
         init_test(cx, |settings| {
-            settings.defaults.jsx_tag_auto_close = Some(JsxTagAutoCloseSettings { enabled: true });
+            settings
+                .defaults
+                .jsx_tag_auto_close
+                .get_or_insert_default()
+                .enabled = Some(true);
         });
 
         let buffer_a = cx.new(|cx| {
@@ -815,27 +1061,15 @@ mod jsx_tag_autoclose_tests {
             );
             buf
         });
-        let buffer_c = cx.new(|cx| {
-            let buf = language::Buffer::local("<span", cx);
-            buf
-        });
+        let buffer_c = cx.new(|cx| language::Buffer::local("<span", cx));
         let buffer = cx.new(|cx| {
             let mut buf = MultiBuffer::new(language::Capability::ReadWrite);
-            buf.push_excerpts(
-                buffer_a,
-                [ExcerptRange::new(text::Anchor::MIN..text::Anchor::MAX)],
-                cx,
-            );
-            buf.push_excerpts(
-                buffer_b,
-                [ExcerptRange::new(text::Anchor::MIN..text::Anchor::MAX)],
-                cx,
-            );
-            buf.push_excerpts(
-                buffer_c,
-                [ExcerptRange::new(text::Anchor::MIN..text::Anchor::MAX)],
-                cx,
-            );
+            let range_a = language::Point::zero()..buffer_a.read(cx).max_point();
+            let range_b = language::Point::zero()..buffer_b.read(cx).max_point();
+            let range_c = language::Point::zero()..buffer_c.read(cx).max_point();
+            buf.set_excerpts_for_path(PathKey::sorted(0), buffer_a, [range_a], 0, cx);
+            buf.set_excerpts_for_path(PathKey::sorted(1), buffer_b, [range_b], 0, cx);
+            buf.set_excerpts_for_path(PathKey::sorted(2), buffer_c, [range_c], 0, cx);
             buf
         });
         let editor = cx.add_window(|window, cx| build_editor(buffer.clone(), window, cx));
@@ -845,9 +1079,9 @@ mod jsx_tag_autoclose_tests {
         cx.update_editor(|editor, window, cx| {
             editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
                 selections.select(vec![
-                    Selection::from_offset(4),
-                    Selection::from_offset(9),
-                    Selection::from_offset(15),
+                    Selection::from_offset(MultiBufferOffset(4)),
+                    Selection::from_offset(MultiBufferOffset(9)),
+                    Selection::from_offset(MultiBufferOffset(15)),
                 ])
             })
         });

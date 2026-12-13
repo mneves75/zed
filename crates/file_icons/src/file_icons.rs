@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::{path::Path, str};
 
 use gpui::{App, SharedString};
-use settings::Settings;
-use theme::{IconTheme, ThemeRegistry, ThemeSettings};
+use settings_content::FolderIndicator;
+use theme::{GlobalTheme, IconTheme, ThemeRegistry};
 use util::paths::PathExt;
 
 #[derive(Debug)]
@@ -11,12 +11,17 @@ pub struct FileIcons {
     icon_theme: Arc<IconTheme>,
 }
 
+/// What a panel draws ahead of a directory's name, in render order.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FolderIndicators {
+    pub chevron: Option<SharedString>,
+    pub icon: Option<SharedString>,
+}
+
 impl FileIcons {
     pub fn get(cx: &App) -> Self {
-        let theme_settings = ThemeSettings::get_global(cx);
-
         Self {
-            icon_theme: theme_settings.active_icon_theme.clone(),
+            icon_theme: GlobalTheme::icon_theme(cx).clone(),
         }
     }
 
@@ -33,10 +38,34 @@ impl FileIcons {
         // TODO: Associate a type with the languages and have the file's language
         //       override these associations
 
-        // check if file name is in suffixes
-        // e.g. catch file named `eslint.config.js` instead of `.eslint.config.js`
-        if let Some(typ) = path.file_name().and_then(|typ| typ.to_str()) {
+        if let Some(mut typ) = path.file_name().and_then(|typ| typ.to_str()) {
+            // check if file name is in suffixes
+            // e.g. catch file named `eslint.config.js` instead of `.eslint.config.js`
             let maybe_path = get_icon_from_suffix(typ);
+            if maybe_path.is_some() {
+                return maybe_path;
+            }
+
+            let mut first_prefix = None;
+            while let Some((prefix, suffix)) = typ.split_once('.') {
+                first_prefix.get_or_insert(prefix);
+                let maybe_path = get_icon_from_suffix(suffix);
+                if maybe_path.is_some() {
+                    return maybe_path;
+                }
+                typ = suffix;
+            }
+            if let Some(prefix) = first_prefix.and_then(get_icon_from_suffix) {
+                // check if stem (before first dot) is in stems
+                // e.g. catch file named `Dockerfile.prod` or `Podfile.lock`
+                return Some(prefix);
+            }
+        }
+
+        // handle cases where the file extension is made up of multiple important
+        // parts (e.g Component.stories.tsx) that refer to an alternative icon style
+        if let Some(suffix) = path.multiple_extensions() {
+            let maybe_path = get_icon_from_suffix(suffix.as_str());
             if maybe_path.is_some() {
                 return maybe_path;
             }
@@ -62,7 +91,7 @@ impl FileIcons {
                 return maybe_path;
             }
         }
-        return this.get_icon_for_type("default", cx);
+        this.get_icon_for_type("default", cx)
     }
 
     fn default_icon_theme(cx: &App) -> Option<Arc<IconTheme>> {
@@ -78,13 +107,48 @@ impl FileIcons {
                 .map(|icon_definition| icon_definition.path.clone())
         }
 
-        get_icon_for_type(&ThemeSettings::get_global(cx).active_icon_theme, typ).or_else(|| {
+        get_icon_for_type(GlobalTheme::icon_theme(cx), typ).or_else(|| {
             Self::default_icon_theme(cx).and_then(|icon_theme| get_icon_for_type(&icon_theme, typ))
         })
     }
 
-    pub fn get_folder_icon(expanded: bool, cx: &App) -> Option<SharedString> {
-        fn get_folder_icon(icon_theme: &Arc<IconTheme>, expanded: bool) -> Option<SharedString> {
+    pub fn get_folder_icon(expanded: bool, path: &Path, cx: &App) -> Option<SharedString> {
+        fn get_folder_icon(
+            icon_theme: &Arc<IconTheme>,
+            path: &Path,
+            expanded: bool,
+        ) -> Option<SharedString> {
+            let name = path.file_name()?.to_str()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+
+            let directory_icons = icon_theme.named_directory_icons.get(name)?;
+
+            if expanded {
+                directory_icons.expanded.clone()
+            } else {
+                directory_icons.collapsed.clone()
+            }
+        }
+
+        get_folder_icon(GlobalTheme::icon_theme(cx), path, expanded)
+            .or_else(|| {
+                Self::default_icon_theme(cx)
+                    .and_then(|icon_theme| get_folder_icon(&icon_theme, path, expanded))
+            })
+            .or_else(|| {
+                // If we can't find a specific folder icon for the folder at the given path, fall back to the generic folder
+                // icon.
+                Self::get_generic_folder_icon(expanded, cx)
+            })
+    }
+
+    fn get_generic_folder_icon(expanded: bool, cx: &App) -> Option<SharedString> {
+        fn get_generic_folder_icon(
+            icon_theme: &Arc<IconTheme>,
+            expanded: bool,
+        ) -> Option<SharedString> {
             if expanded {
                 icon_theme.directory_icons.expanded.clone()
             } else {
@@ -92,9 +156,9 @@ impl FileIcons {
             }
         }
 
-        get_folder_icon(&ThemeSettings::get_global(cx).active_icon_theme, expanded).or_else(|| {
+        get_generic_folder_icon(GlobalTheme::icon_theme(cx), expanded).or_else(|| {
             Self::default_icon_theme(cx)
-                .and_then(|icon_theme| get_folder_icon(&icon_theme, expanded))
+                .and_then(|icon_theme| get_generic_folder_icon(&icon_theme, expanded))
         })
     }
 
@@ -107,9 +171,143 @@ impl FileIcons {
             }
         }
 
-        get_chevron_icon(&ThemeSettings::get_global(cx).active_icon_theme, expanded).or_else(|| {
+        get_chevron_icon(GlobalTheme::icon_theme(cx), expanded).or_else(|| {
             Self::default_icon_theme(cx)
                 .and_then(|icon_theme| get_chevron_icon(&icon_theme, expanded))
         })
+    }
+
+    /// Resolves what a panel should draw ahead of a directory's name. Shared by every
+    /// panel that exposes a `folder_indicator` setting so they stay in agreement.
+    pub fn get_folder_indicators(
+        indicator: FolderIndicator,
+        expanded: bool,
+        path: &Path,
+        cx: &App,
+    ) -> FolderIndicators {
+        let chevron = indicator
+            .shows_chevron()
+            .then(|| Self::get_chevron_icon(expanded, cx))
+            .flatten();
+        let icon = indicator
+            .shows_icon()
+            .then(|| Self::get_folder_icon(expanded, path, cx))
+            .flatten();
+
+        FolderIndicators { chevron, icon }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[gpui::test]
+    fn test_folder_indicators_per_setting(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(theme::LoadThemes::JustBase, cx);
+        });
+
+        let path = PathBuf::from("src");
+
+        cx.update(|cx| {
+            let icon_only =
+                FileIcons::get_folder_indicators(FolderIndicator::Icon, false, &path, cx);
+            assert_eq!(icon_only.chevron, None);
+            assert_eq!(
+                icon_only.icon,
+                Some("icons/file_icons/folder.svg".into()),
+                "`icon` should draw the folder icon and no chevron"
+            );
+
+            let chevron_only =
+                FileIcons::get_folder_indicators(FolderIndicator::Chevron, false, &path, cx);
+            assert_eq!(
+                chevron_only.chevron,
+                Some("icons/file_icons/chevron_right.svg".into())
+            );
+            assert_eq!(
+                chevron_only.icon, None,
+                "`chevron` should draw the chevron and no folder icon"
+            );
+
+            let both = FileIcons::get_folder_indicators(FolderIndicator::Both, false, &path, cx);
+            assert_eq!(
+                both.chevron,
+                Some("icons/file_icons/chevron_right.svg".into())
+            );
+            assert_eq!(both.icon, Some("icons/file_icons/folder.svg".into()));
+        });
+    }
+
+    #[gpui::test]
+    fn test_folder_indicators_reflect_expanded_state(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(theme::LoadThemes::JustBase, cx);
+        });
+
+        let path = PathBuf::from("src");
+
+        cx.update(|cx| {
+            let collapsed =
+                FileIcons::get_folder_indicators(FolderIndicator::Both, false, &path, cx);
+            assert_eq!(
+                collapsed.chevron,
+                Some("icons/file_icons/chevron_right.svg".into())
+            );
+            assert_eq!(collapsed.icon, Some("icons/file_icons/folder.svg".into()));
+
+            let expanded = FileIcons::get_folder_indicators(FolderIndicator::Both, true, &path, cx);
+            assert_eq!(
+                expanded.chevron,
+                Some("icons/file_icons/chevron_down.svg".into())
+            );
+            assert_eq!(
+                expanded.icon,
+                Some("icons/file_icons/folder_open.svg".into())
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_folder_indicator_default_is_icon(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(theme::LoadThemes::JustBase, cx);
+        });
+
+        let path = PathBuf::from("src");
+
+        cx.update(|cx| {
+            let default =
+                FileIcons::get_folder_indicators(FolderIndicator::default(), false, &path, cx);
+            assert_eq!(
+                default,
+                FileIcons::get_folder_indicators(FolderIndicator::Icon, false, &path, cx),
+                "the default must stay `icon` so existing users see no change"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_suffix_matches_take_precedence_over_prefixes(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(theme::LoadThemes::JustBase, cx);
+        });
+
+        cx.update(|cx| {
+            assert_eq!(
+                FileIcons::get_icon("mod.rs".as_ref(), cx),
+                Some("icons/file_icons/rust.svg".into())
+            );
+            assert_eq!(
+                FileIcons::get_icon("Dockerfile.rs".as_ref(), cx),
+                Some("icons/file_icons/rust.svg".into())
+            );
+            assert_eq!(
+                FileIcons::get_icon("go.mod".as_ref(), cx),
+                Some("icons/file_icons/go.svg".into())
+            );
+        });
     }
 }
